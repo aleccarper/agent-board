@@ -27,6 +27,11 @@ pub fn run(event: &str) -> Result<()> {
         Some(cwd) => PathBuf::from(cwd),
         None => std::env::current_dir()?,
     };
+    // NOTE: this runs after every shell command, so the common case leaves before touching the board.
+    let is_shell = event == "tool" && input["tool_name"].as_str() == Some("Bash");
+    if is_shell && !opens_pull_request(&input) {
+        return Ok(());
+    }
     let mut ctx = Ctx::open(Some(session_id), &cwd)?;
     if event == "wait" {
         if let Some(text) = wait(&mut ctx, session_id)? {
@@ -51,14 +56,21 @@ pub fn run(event: &str) -> Result<()> {
     Ok(())
 }
 
+fn opens_pull_request(input: &Value) -> bool {
+    // NOTE: only a command that runs it counts; the words inside a script or a quoted string do not.
+    let Some(command) = input["tool_input"]["command"].as_str() else {
+        return false;
+    };
+    command.split(['\n', ';', '&', '|']).any(|part| {
+        let part = part.trim();
+        part.strip_prefix("rtk ").unwrap_or(part).trim_start().starts_with("gh pr create")
+    })
+}
+
 /// After a tool call: counts file edits, and asks for a post the moment a pull request is opened.
 fn tool(ctx: &mut Ctx, input: &Value) -> Result<Option<String>> {
     if input["tool_name"].as_str() != Some("Bash") {
         ctx.note_edit()?;
-        return Ok(None);
-    }
-    let command = input["tool_input"]["command"].as_str().unwrap_or("");
-    if !command.contains("gh pr create") {
         return Ok(None);
     }
     Ok(Some(

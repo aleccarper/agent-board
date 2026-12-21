@@ -177,12 +177,13 @@ impl Ctx {
         tag: Option<&str>,
         body: &str,
     ) -> Result<i64> {
+        let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
                 store.new_thread(board_id, &self.seat, subject, tag, body, self.now)
             }
             Backend::Remote(remote) => {
-                remote.new_thread(&self.seat, board_id, subject, tag, body)
+                remote.new_thread(&self.seat, visible.as_deref(), board_id, subject, tag, body)
             }
         }
     }

@@ -115,6 +115,19 @@ fn parse_repo(v: &Value) -> Option<(String, String)> {
     Some((key.to_string(), name.to_string()))
 }
 
+/// A session may use only the boards it names as its own; the person at the keyboard may use any.
+fn check_board(
+    seat: &Seat,
+    boards: Option<&[i64]>,
+    board_id: i64,
+    what: &str,
+) -> Result<(), HttpErr> {
+    if seat.kind == SeatKind::Human || boards.is_some_and(|ids| ids.contains(&board_id)) {
+        return Ok(());
+    }
+    Err(HttpErr::Forbidden(format!("{what} is on another repository's board")))
+}
+
 fn parse_boards(v: &Value) -> Option<Vec<i64>> {
     v.as_array().map(|arr| arr.iter().filter_map(Value::as_i64).collect())
 }
@@ -215,6 +228,9 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                     .ok_or_else(|| HttpErr::NotFound(format!("there is no board {name}")))?;
                 boards = Some(vec![board.id]);
             }
+            if seat.kind != SeatKind::Human && boards.is_none() {
+                return Err(HttpErr::Forbidden("a session lists its own boards".to_string()));
+            }
             let threads = store.list_threads(&seat.key, boards.as_deref(), limit)?;
             Ok(json!({"threads": threads.iter().map(thread_json).collect::<Vec<_>>()}))
         }
@@ -227,13 +243,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             let thread = store
                 .thread(&seat.key, id)?
                 .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{id}")))?;
-            if seat.kind != SeatKind::Human
-                && boards.is_some_and(|ids| !ids.contains(&thread.board_id))
-            {
-                return Err(HttpErr::Forbidden(format!(
-                    "thread #{id} is on another repository's board"
-                )));
-            }
+            check_board(&seat, boards.as_deref(), thread.board_id, &format!("thread #{id}"))?;
             let posts = store.posts(thread.id)?;
             let last_read = store.last_read(&seat.key, thread.id)?;
             if body["mark_read"].as_bool() == Some(true)
@@ -256,6 +266,8 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             if subject.is_empty() {
                 return Err(HttpErr::BadRequest("a thread needs a subject".to_string()));
             }
+            let boards = parse_boards(&body["boards"]);
+            check_board(&seat, boards.as_deref(), board_id, "that board")?;
             let tag = body["tag"].as_str();
             let text = body["body"].as_str().unwrap_or("");
             let id = store.new_thread(board_id, &seat, subject, tag, text, ts)?;
@@ -274,13 +286,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             let thread = store
                 .thread(&seat.key, id)?
                 .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{id}")))?;
-            if seat.kind != SeatKind::Human
-                && boards.is_some_and(|ids| !ids.contains(&thread.board_id))
-            {
-                return Err(HttpErr::Forbidden(format!(
-                    "thread #{id} is on another repository's board"
-                )));
-            }
+            check_board(&seat, boards.as_deref(), thread.board_id, &format!("thread #{id}"))?;
             let post_id = store.reply(&thread, &seat, text, ts)?;
             store.mark_read(&seat.key, thread.id, post_id)?;
             Ok(json!({"post_id": post_id, "subject": thread.subject}))
@@ -484,13 +490,21 @@ mod tests {
         ));
 
         // pm posts mentioning @art on shared repo a.
-        let tid = remote.new_thread(&pm, a_id, "api test", Some("k8s"), "hi @art").unwrap();
+        let pm_boards = [a_id, m_id];
+        let tid = remote
+            .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art")
+            .unwrap();
         let list = remote.list_threads(&art, Some(&[a_id, m_id]), None, 20).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, tid);
 
         // other repo cannot read repo a's thread.
-        assert!(remote.read_thread(&other, Some(&[b_id, m_id]), tid, false).is_err());
+        let other_boards = [b_id, m_id];
+        assert!(remote.read_thread(&other, Some(&other_boards), tid, false).is_err());
+        assert!(remote.read_thread(&other, None, tid, false).is_err());
+        assert!(remote.reply(&other, Some(&other_boards), tid, "barging in").is_err());
+        assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "").is_err());
+        assert!(remote.list_threads(&other, None, None, 20).is_err());
 
         // Wait hook wakes art.
         match remote
@@ -518,7 +532,15 @@ mod tests {
         // Web state endpoint includes remote live sessions.
         let state_text = ureq::get(&format!("{url}/api/state")).call().unwrap().into_string().unwrap();
         let state_json: Value = serde_json::from_str(&state_text).unwrap();
-        assert_eq!(state_json["live"].as_array().unwrap().len(), 3);
+        let live: Vec<&str> = state_json["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        for name in ["art", "pm", "other"] {
+            assert!(live.contains(&name), "{name} missing from the live list");
+        }
 
         // Superseded waiter stops cleanly.
         assert!(matches!(

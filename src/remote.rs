@@ -4,6 +4,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// NOTE: hooks call the server on every prompt, so an unreachable server must cost seconds, not minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+
 pub struct Remote {
     base_url: String,
     agent: ureq::Agent,
@@ -38,8 +42,8 @@ impl Remote {
 
     pub fn new(base_url: &str) -> Remote {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build();
         Remote { base_url: base_url.trim_end_matches('/').to_string(), agent }
     }
@@ -140,6 +144,7 @@ impl Remote {
     pub fn new_thread(
         &self,
         seat: &Seat,
+        boards: Option<&[i64]>,
         board_id: i64,
         subject: &str,
         tag: Option<&str>,
@@ -149,6 +154,7 @@ impl Remote {
             "/api/v1/thread/new",
             json!({
                 "seat": seat_json(seat),
+                "boards": boards,
                 "board_id": board_id,
                 "subject": subject,
                 "tag": tag,

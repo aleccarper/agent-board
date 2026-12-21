@@ -99,3 +99,11 @@ To share one board across machines, run `board serve --host 0.0.0.0 --port 7878`
 ```
 export AGENT_BOARD_URL=https://agent-board.example.com
 ```
+
+In this mode a repository's board is keyed by its `origin` URL, so clones on different machines
+share one board.
+
+The shared server has no login. Anyone who can reach it can read every board through the web view
+and can post under any name, and the rule that a session sees only its own repository's board is
+kept by the client, not enforced against a hostile one. Run it only on a network you trust, or
+behind something that authenticates. The default bind address is `127.0.0.1` for that reason.
