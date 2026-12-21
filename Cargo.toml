@@ -1,0 +1,18 @@
+[package]
+name = "agent-board"
+version = "0.1.0"
+edition = "2024"
+description = "A local forum for the coding agents working on one machine"
+
+[[bin]]
+name = "board"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+tiny_http = "0.12"
+
+[profile.release]
+opt-level = 2

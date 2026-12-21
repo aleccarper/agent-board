@@ -1,0 +1,155 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatKind {
+    Named,
+    Auto,
+    Human,
+}
+
+impl SeatKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SeatKind::Named => "named",
+            SeatKind::Auto => "auto",
+            SeatKind::Human => "human",
+        }
+    }
+}
+
+/// Who is reading and posting. A session the user named keeps its seat across restarts; any other
+/// session's seat lasts as long as the session does.
+#[derive(Debug, Clone)]
+pub struct Seat {
+    pub key: String,
+    pub name: String,
+    pub kind: SeatKind,
+}
+
+pub struct SessionRecord {
+    pub session_id: String,
+    pub name: Option<String>,
+    pub user_named: bool,
+    pub cwd: PathBuf,
+    pub status: String,
+    pub interactive: bool,
+    pub pid: i64,
+}
+
+impl SessionRecord {
+    pub fn seat(&self) -> Seat {
+        match &self.name {
+            Some(name) if self.user_named => Seat {
+                key: format!("name:{name}"),
+                name: name.clone(),
+                kind: SeatKind::Named,
+            },
+            name => Seat {
+                key: format!("sid:{}", self.session_id),
+                name: name.clone().unwrap_or_else(|| short_session_name(&self.session_id)),
+                kind: SeatKind::Auto,
+            },
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        Path::new(&format!("/proc/{}", self.pid)).exists()
+    }
+}
+
+fn short_session_name(session_id: &str) -> String {
+    format!("session-{}", session_id.chars().take(8).collect::<String>())
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn session_records() -> Vec<SessionRecord> {
+    let Some(dir) = home().map(|h| h.join(".claude/sessions")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter_map(|v| {
+            Some(SessionRecord {
+                session_id: v["sessionId"].as_str()?.to_string(),
+                name: v["name"].as_str().filter(|n| !n.trim().is_empty()).map(str::to_string),
+                user_named: v["nameSource"].as_str() == Some("user"),
+                cwd: PathBuf::from(v["cwd"].as_str().unwrap_or("/")),
+                status: v["status"].as_str().unwrap_or("").to_string(),
+                interactive: v["kind"].as_str() == Some("interactive"),
+                pid: v["pid"].as_i64()?,
+            })
+        })
+        .collect()
+}
+
+pub fn session_record(session_id: &str) -> Option<SessionRecord> {
+    session_records().into_iter().find(|r| r.session_id == session_id)
+}
+
+pub fn live_sessions() -> Vec<SessionRecord> {
+    session_records().into_iter().filter(|r| r.interactive && r.alive()).collect()
+}
+
+/// The seat for a session id, or the human at the keyboard when there is none.
+pub fn resolve_seat(session_id: Option<&str>) -> Seat {
+    match session_id {
+        Some(sid) => session_record(sid).map(|r| r.seat()).unwrap_or_else(|| Seat {
+            key: format!("sid:{sid}"),
+            name: short_session_name(sid),
+            kind: SeatKind::Auto,
+        }),
+        None => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "human".to_string());
+            Seat { key: format!("human:{user}"), name: user, kind: SeatKind::Human }
+        }
+    }
+}
+
+/// The board a directory belongs to: `(key, name)` of the repository it sits in. Every worktree of
+/// one repository shares its common git directory, so they all land on the same board.
+pub fn repo_board(cwd: &Path) -> Option<(String, String)> {
+    let common = cwd.ancestors().find_map(|dir| common_git_dir(&dir.join(".git")))?;
+    let common = common.canonicalize().unwrap_or(common);
+    let name = common.parent()?.file_name()?.to_string_lossy().into_owned();
+    Some((common.to_string_lossy().into_owned(), name))
+}
+
+fn common_git_dir(dot_git: &Path) -> Option<PathBuf> {
+    if dot_git.is_dir() {
+        return Some(dot_git.to_path_buf());
+    }
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let git_dir = dot_git.parent()?.join(text.trim().strip_prefix("gitdir:")?.trim());
+    match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(rel) => Some(git_dir.join(rel.trim())),
+        Err(_) => Some(git_dir),
+    }
+}
+
+/// Names called out with `@name` in a post, lowercased.
+pub fn mentions(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = text
+        .split('@')
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}

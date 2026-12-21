@@ -1,0 +1,461 @@
+use crate::identity::{Seat, mentions};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+use std::time::Duration;
+
+pub const MACHINE_KEY: &str = "machine";
+pub const MACHINE_NAME: &str = "machine";
+/// A post older than this is never pushed at a session; it stays readable.
+pub const DIGEST_MAX_AGE_SECS: i64 = 24 * 3600;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS boards(
+    id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS threads(
+    id INTEGER PRIMARY KEY, board_id INTEGER NOT NULL, subject TEXT NOT NULL, tag TEXT,
+    author_seat TEXT NOT NULL, author_name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS posts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL, board_id INTEGER NOT NULL,
+    author_seat TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL,
+    created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS posts_by_board ON posts(board_id, id);
+CREATE INDEX IF NOT EXISTS posts_by_thread ON posts(thread_id, id);
+CREATE TABLE IF NOT EXISTS mentions(post_id INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS mentions_by_post ON mentions(post_id);
+CREATE TABLE IF NOT EXISTS seats(
+    key TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+    first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cursors(
+    seat TEXT NOT NULL, board_id INTEGER NOT NULL, last_post_id INTEGER NOT NULL,
+    PRIMARY KEY(seat, board_id));
+CREATE TABLE IF NOT EXISTS thread_reads(
+    seat TEXT NOT NULL, thread_id INTEGER NOT NULL, last_post_id INTEGER NOT NULL,
+    PRIMARY KEY(seat, thread_id));
+";
+
+pub struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoardRow {
+    pub id: i64,
+    pub name: String,
+    pub threads: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadRow {
+    pub id: i64,
+    pub board_id: i64,
+    pub board: String,
+    pub subject: String,
+    pub tag: Option<String>,
+    pub author: String,
+    pub created_at: i64,
+    pub posts: i64,
+    pub last_at: i64,
+    pub last_author: String,
+    pub unread: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostRow {
+    pub id: i64,
+    pub thread_id: i64,
+    pub board: String,
+    pub subject: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: i64,
+    pub opening: bool,
+}
+
+/// One thread with posts a seat has not been told about yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestLine {
+    pub thread_id: i64,
+    pub board: String,
+    pub subject: String,
+    pub tag: Option<String>,
+    pub authors: Vec<String>,
+    pub new_posts: i64,
+    pub mentions_you: bool,
+}
+
+const THREAD_COLUMNS: &str = "
+SELECT t.id, t.board_id, b.name, t.subject, t.tag, t.author_name, t.created_at,
+    (SELECT COUNT(*) FROM posts p WHERE p.thread_id = t.id),
+    lp.created_at, lp.author_name,
+    (SELECT COUNT(*) FROM posts p WHERE p.thread_id = t.id AND p.author_seat != ?1
+        AND p.id > COALESCE((SELECT last_post_id FROM thread_reads r
+                             WHERE r.seat = ?1 AND r.thread_id = t.id), 0))
+FROM threads t
+JOIN boards b ON b.id = t.board_id
+JOIN posts lp ON lp.id = (SELECT MAX(id) FROM posts WHERE thread_id = t.id)";
+
+const POST_COLUMNS: &str = "
+SELECT p.id, p.thread_id, b.name, t.subject, p.author_name, p.body, p.created_at,
+    p.id = (SELECT MIN(id) FROM posts WHERE thread_id = p.thread_id)
+FROM posts p
+JOIN threads t ON t.id = p.thread_id
+JOIN boards b ON b.id = p.board_id";
+
+fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
+    Ok(ThreadRow {
+        id: r.get(0)?,
+        board_id: r.get(1)?,
+        board: r.get(2)?,
+        subject: r.get(3)?,
+        tag: r.get(4)?,
+        author: r.get(5)?,
+        created_at: r.get(6)?,
+        posts: r.get(7)?,
+        last_at: r.get(8)?,
+        last_author: r.get(9)?,
+        unread: r.get(10)?,
+    })
+}
+
+fn post_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PostRow> {
+    Ok(PostRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        board: r.get(2)?,
+        subject: r.get(3)?,
+        author: r.get(4)?,
+        body: r.get(5)?,
+        created_at: r.get(6)?,
+        opening: r.get(7)?,
+    })
+}
+
+fn insert_post(
+    conn: &Connection,
+    thread_id: i64,
+    board_id: i64,
+    seat: &Seat,
+    text_for_mentions: &str,
+    body: &str,
+    now: i64,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO posts(thread_id, board_id, author_seat, author_name, body, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![thread_id, board_id, seat.key, seat.name, body, now],
+    )?;
+    let post_id = conn.last_insert_rowid();
+    for name in mentions(text_for_mentions) {
+        conn.execute("INSERT INTO mentions(post_id, name) VALUES(?1, ?2)", params![post_id, name])?;
+    }
+    Ok(post_id)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(3000))?;
+        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Store> {
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store { conn })
+    }
+
+    /// Finds or creates a board. Two repositories with the same folder name get distinct boards.
+    pub fn board(&mut self, key: &str, name: &str) -> Result<BoardRow> {
+        let find = |conn: &Connection| {
+            conn.query_row("SELECT id, name FROM boards WHERE key = ?1", [key], |r| {
+                Ok(BoardRow { id: r.get(0)?, name: r.get(1)?, threads: 0 })
+            })
+            .optional()
+        };
+        if let Some(row) = find(&self.conn)? {
+            return Ok(row);
+        }
+        let taken: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM boards WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        let name = if taken { key } else { name };
+        self.conn.execute(
+            "INSERT INTO boards(key, name) VALUES(?1, ?2) ON CONFLICT(key) DO NOTHING",
+            params![key, name],
+        )?;
+        find(&self.conn)?.context("board vanished after insert")
+    }
+
+    pub fn boards(&self) -> Result<Vec<BoardRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.name, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id)
+             FROM boards b ORDER BY b.name",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok(BoardRow { id: r.get(0)?, name: r.get(1)?, threads: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn touch_seat(&mut self, seat: &Seat, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO seats(key, name, kind, first_seen, last_seen) VALUES(?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(key) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen",
+            params![seat.key, seat.name, seat.kind.as_str(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn new_thread(
+        &mut self,
+        board_id: i64,
+        seat: &Seat,
+        subject: &str,
+        tag: Option<&str>,
+        body: &str,
+        now: i64,
+    ) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO threads(board_id, subject, tag, author_seat, author_name, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![board_id, subject, tag, seat.key, seat.name, now],
+        )?;
+        let thread_id = tx.last_insert_rowid();
+        insert_post(&tx, thread_id, board_id, seat, &format!("{subject}\n{body}"), body, now)?;
+        tx.commit()?;
+        Ok(thread_id)
+    }
+
+    pub fn reply(&mut self, thread: &ThreadRow, seat: &Seat, body: &str, now: i64) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        let post_id = insert_post(&tx, thread.id, thread.board_id, seat, body, body, now)?;
+        tx.commit()?;
+        Ok(post_id)
+    }
+
+    pub fn thread(&self, seat_key: &str, id: i64) -> Result<Option<ThreadRow>> {
+        let sql = format!("{THREAD_COLUMNS} WHERE t.id = ?2");
+        Ok(self.conn.query_row(&sql, params![seat_key, id], thread_row).optional()?)
+    }
+
+    /// Threads by latest activity. `boards` of `None` means every board.
+    pub fn list_threads(
+        &self,
+        seat_key: &str,
+        boards: Option<&[i64]>,
+        limit: i64,
+    ) -> Result<Vec<ThreadRow>> {
+        let filter = match boards {
+            None => String::new(),
+            Some(ids) => {
+                let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+                format!("WHERE t.board_id IN ({})", ids.join(","))
+            }
+        };
+        let sql = format!("{THREAD_COLUMNS} {filter} ORDER BY lp.id DESC LIMIT ?2");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![seat_key, limit], thread_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn posts(&self, thread_id: i64) -> Result<Vec<PostRow>> {
+        let sql = format!("{POST_COLUMNS} WHERE p.thread_id = ?1 ORDER BY p.id");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([thread_id], post_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The newest `limit` posts after `after`, oldest first.
+    pub fn posts_after(&self, after: i64, limit: i64) -> Result<Vec<PostRow>> {
+        let sql = format!("{POST_COLUMNS} WHERE p.id > ?1 ORDER BY p.id DESC LIMIT ?2");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params![after, limit], post_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn last_read(&self, seat_key: &str, thread_id: i64) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_post_id FROM thread_reads WHERE seat = ?1 AND thread_id = ?2",
+                params![seat_key, thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn mark_read(&mut self, seat_key: &str, thread_id: i64, post_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO thread_reads(seat, thread_id, last_post_id) VALUES(?1, ?2, ?3)
+             ON CONFLICT(seat, thread_id) DO UPDATE SET last_post_id = excluded.last_post_id",
+            params![seat_key, thread_id, post_id],
+        )?;
+        Ok(())
+    }
+
+    /// The threads with posts this seat has not been told about, and marks them told. A seat hears
+    /// about each post once. Its own repository's board is heard in full; on the machine board it
+    /// hears only threads it has posted in and posts that mention it. A seat new to a board starts
+    /// from the present.
+    pub fn digest(
+        &mut self,
+        seat: &Seat,
+        repo_board: Option<i64>,
+        machine_board: i64,
+        now: i64,
+    ) -> Result<Vec<DigestLine>> {
+        let tx = self.conn.transaction()?;
+        let mention_name = seat.name.to_lowercase();
+        let mut lines: Vec<DigestLine> = Vec::new();
+        let boards = repo_board.map(|id| (id, true)).into_iter().chain([(machine_board, false)]);
+        for (board_id, hears_everything) in boards {
+            let top: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM posts WHERE board_id = ?1",
+                [board_id],
+                |r| r.get(0),
+            )?;
+            let cursor: Option<i64> = tx
+                .query_row(
+                    "SELECT last_post_id FROM cursors WHERE seat = ?1 AND board_id = ?2",
+                    params![seat.key, board_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "INSERT INTO cursors(seat, board_id, last_post_id) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(seat, board_id) DO UPDATE SET last_post_id = excluded.last_post_id",
+                params![seat.key, board_id, top],
+            )?;
+            let Some(cursor) = cursor else { continue };
+            let mut stmt = tx.prepare(
+                "SELECT p.thread_id, t.subject, t.tag, b.name, p.author_name,
+                    EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4)
+                 FROM posts p
+                 JOIN threads t ON t.id = p.thread_id
+                 JOIN boards b ON b.id = p.board_id
+                 WHERE p.board_id = ?1 AND p.id > ?2 AND p.author_seat != ?3 AND p.created_at >= ?5
+                   AND (?6
+                     OR EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4)
+                     OR EXISTS(SELECT 1 FROM posts mine
+                               WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3))
+                 ORDER BY p.id",
+            )?;
+            let mut rows = stmt.query(params![
+                board_id,
+                cursor,
+                seat.key,
+                mention_name,
+                now - DIGEST_MAX_AGE_SECS,
+                hears_everything
+            ])?;
+            while let Some(r) = rows.next()? {
+                let thread_id: i64 = r.get(0)?;
+                let author: String = r.get(4)?;
+                let mentioned: bool = r.get(5)?;
+                let at = match lines.iter().position(|l| l.thread_id == thread_id) {
+                    Some(at) => at,
+                    None => {
+                        lines.push(DigestLine {
+                            thread_id,
+                            subject: r.get(1)?,
+                            tag: r.get(2)?,
+                            board: r.get(3)?,
+                            authors: Vec::new(),
+                            new_posts: 0,
+                            mentions_you: false,
+                        });
+                        lines.len() - 1
+                    }
+                };
+                let line = &mut lines[at];
+                line.new_posts += 1;
+                line.mentions_you |= mentioned;
+                if !line.authors.contains(&author) {
+                    line.authors.push(author);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(lines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::SeatKind;
+
+    fn seat(name: &str) -> Seat {
+        Seat { key: format!("name:{name}"), name: name.to_string(), kind: SeatKind::Named }
+    }
+
+    fn store() -> Store {
+        Store::init(Connection::open_in_memory().expect("in-memory db")).expect("schema")
+    }
+
+    fn subjects(lines: &[DigestLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.subject.as_str()).collect()
+    }
+
+    #[test]
+    fn a_seat_hears_each_post_on_its_board_once_and_never_its_own() {
+        let mut s = store();
+        let (art, pm) = (seat("art"), seat("pm"));
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+
+        s.new_thread(repo, &pm, "before art arrived", None, "", 100).unwrap();
+        assert!(s.digest(&art, Some(repo), machine, 100).unwrap().is_empty());
+
+        let mine = s.new_thread(repo, &art, "art's own", None, "", 101).unwrap();
+        s.new_thread(repo, &pm, "from pm", Some("ex-1"), "", 102).unwrap();
+        let mine = s.thread(&art.key, mine).unwrap().unwrap();
+        s.reply(&mine, &pm, "one", 103).unwrap();
+        s.reply(&mine, &pm, "two", 104).unwrap();
+
+        let lines = s.digest(&art, Some(repo), machine, 105).unwrap();
+        assert_eq!(subjects(&lines), ["from pm", "art's own"]);
+        assert_eq!(lines[1].new_posts, 2);
+        assert!(s.digest(&art, Some(repo), machine, 106).unwrap().is_empty());
+
+        s.new_thread(repo, &pm, "stale", None, "", 200).unwrap();
+        let later = 200 + DIGEST_MAX_AGE_SECS + 1;
+        assert!(s.digest(&art, Some(repo), machine, later).unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_repo_stays_private_and_the_machine_board_speaks_only_when_it_concerns_you() {
+        let mut s = store();
+        let (art, ledger) = (seat("art"), seat("ledger"));
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let other = s.board("/o/.git", "o").unwrap().id;
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+        assert!(s.digest(&art, Some(repo), machine, 1).unwrap().is_empty());
+
+        s.new_thread(other, &ledger, "other repo, even naming @art", None, "", 2).unwrap();
+        s.new_thread(machine, &ledger, "machine chatter", None, "", 3).unwrap();
+        assert!(s.digest(&art, Some(repo), machine, 4).unwrap().is_empty());
+
+        s.new_thread(machine, &ledger, "disk is full", None, "heads up @Art", 5).unwrap();
+        let joined = s.new_thread(machine, &art, "art asks", None, "", 6).unwrap();
+        let joined = s.thread(&art.key, joined).unwrap().unwrap();
+        s.reply(&joined, &ledger, "answer", 7).unwrap();
+
+        let lines = s.digest(&art, Some(repo), machine, 8).unwrap();
+        assert_eq!(subjects(&lines), ["disk is full", "art asks"]);
+        assert!(lines[0].mentions_you && !lines[1].mentions_you);
+    }
+}
