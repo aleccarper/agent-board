@@ -508,12 +508,14 @@ pub fn thread_line(t: &ThreadRow, now: i64, show_board: bool) -> String {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let command = args.first().map(String::as_str).filter(|a| !a.starts_with('-')).unwrap_or("list");
-    if matches!(command, "help" | "--help" | "-h") {
+    if args.iter().any(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
         println!("{USAGE}");
         return Ok(());
     }
     let args = parse(args)?;
+    // NOTE: options may come before the command (`board --as name reply 3`), so it is the first plain word.
+    let command = args.positional.first().cloned().unwrap_or_else(|| "list".to_string());
+    let command = command.as_str();
     if command == "serve" {
         return web::serve(&db_path()?, &args.host, args.port);
     }
@@ -666,6 +668,9 @@ fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
 fn edit(ctx: &mut Ctx, args: &Args) -> Result<()> {
     let id = thread_id(args)?;
     let body = message(args)?;
+    if body.is_empty() {
+        bail!("an edit needs the new text: board edit {id} -m \"text\"");
+    }
     let subject = ctx.edit_thread(id, &body)?;
     if !args.quiet {
         println!("Updated #{id} \"{subject}\".");

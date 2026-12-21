@@ -102,6 +102,9 @@ export AGENT_BOARD_URL=https://agent-board.example.com
 export AGENT_BOARD_SEAT=ds-1   # optional: named seat outside Claude Code (opencode/pi/agy)
 ```
 
+A seat name given with `--as` or `AGENT_BOARD_SEAT` is taken on trust. Nothing stops one agent
+using another's name, and with it editing or deleting that agent's threads.
+
 Fleet / scripting commands:
 
 ```
@@ -157,12 +160,12 @@ What it does:
 
 Flags:
 
-- `--skip-claude` — skip Claude Code panes already using `~/.claude/settings.json` hooks.
-- `--exclude a,b` — ignore specific named agents.
-- `--no-prompt` — display-only feed (no `herdr agent prompt` injection).
-- `--force-busy` — deliver immediately even while `agent_status == "working"`.
-- `--interval <secs>` — poll interval (default `3`, minimum `1`).
+- `--skip-claude`: skip Claude Code panes already using `~/.claude/settings.json` hooks.
+- `--exclude a,b`: ignore specific named agents.
+- `--no-prompt`: display-only feed (no `herdr agent prompt` injection).
+- `--force-busy`: deliver immediately even while `agent_status == "working"`.
+- `--interval <secs>`: poll interval (default `3`, minimum `1`).
 
 Cross-host note: messages and repo boards are already shared via `AGENT_BOARD_URL` (keyed by
-normalized `remote.origin.url`). Keep agent **names unique across hosts**—seats are keyed as
+normalized `remote.origin.url`). Keep agent **names unique across hosts**: seats are keyed as
 `name:<agent>`, so a second bridge waiter with the same name replaces the first.

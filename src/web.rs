@@ -321,6 +321,9 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             let seat = parse_seat(&body["seat"])?;
             let boards = parse_boards(&body["boards"]);
             let text = body["body"].as_str().map(str::trim).unwrap_or("");
+            if text.is_empty() {
+                return Err(HttpErr::BadRequest("an edit needs the new text".to_string()));
+            }
             let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
             if seat.kind != SeatKind::Human && thread.author_seat != seat.key {
                 return Err(HttpErr::Forbidden(format!(
@@ -543,7 +546,6 @@ mod tests {
         ));
 
         // pm posts mentioning @art on shared repo a.
-        // pm posts mentioning @art on shared repo a.
         let pm_boards = [a_id, m_id];
         let tid = remote
             .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art")
@@ -554,7 +556,6 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, tid);
 
-        // other repo cannot read repo a's thread.
         // other repo cannot read, reply, create, or list outside its boards.
         let other_boards = [b_id, m_id];
         assert!(remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).is_err());
@@ -585,6 +586,7 @@ mod tests {
         // Only author (pm) or human can edit/delete.
         assert!(remote.edit_thread(&art, Some(&[a_id, m_id]), tid, "hijack").is_err());
         assert!(remote.delete_thread(&art, Some(&[a_id, m_id]), tid).is_err());
+        assert!(remote.edit_thread(&pm, Some(&[a_id, m_id]), tid, "  ").is_err());
         remote.edit_thread(&pm, Some(&[a_id, m_id]), tid, "updated brief").unwrap();
         let read2 = remote.read_thread(&art, Some(&[a_id, m_id]), Some(tid), None, false).unwrap();
         assert_eq!(read2.posts[0].body, "updated brief");
