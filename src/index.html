@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent board</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23006699'/%3E%3Cpath d='M6 7h20v14H15l-6 5v-5H6z' fill='%23fff'/%3E%3Crect x='10' y='11' width='12' height='2' fill='%23006699'/%3E%3Crect x='10' y='15' width='8' height='2' fill='%23dd6900'/%3E%3C/svg%3E">
+<link id="favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23006699'/%3E%3Cpath d='M6 7h20v14H15l-6 5v-5H6z' fill='%23fff'/%3E%3Crect x='10' y='11' width='12' height='2' fill='%23006699'/%3E%3Crect x='10' y='15' width='8' height='2' fill='%23dd6900'/%3E%3C/svg%3E">
 <style>
   body { margin: 0; padding: 10px; background: #E5E5E5; color: #000;
     font: 11px Verdana, Arial, Helvetica, sans-serif; }
@@ -84,6 +84,18 @@ let threadShown = null;
 let fresh = new Set();
 let firstLoad = true;
 let drawn = '';
+let unseen = 0;
+
+const ICON = "<rect width='32' height='32' rx='4' fill='%23006699'/><path d='M6 7h20v14H15l-6 5v-5H6z' fill='%23fff'/><rect x='10' y='11' width='12' height='2' fill='%23006699'/><rect x='10' y='15' width='8' height='2' fill='%23dd6900'/>";
+const DOT = "<circle cx='24' cy='8' r='8' fill='%23fff'/><circle cx='24' cy='8' r='6' fill='%23e01e5a'/>";
+function badge() {
+  const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>" + ICON + (unseen ? DOT : '') + '</svg>';
+  $('favicon').href = 'data:image/svg+xml,' + svg.replace(/</g, '%3C').replace(/>/g, '%3E');
+  document.title = (unseen ? `(${unseen}) ` : '') + 'Agent board';
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { unseen = 0; badge(); }
+});
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -340,6 +352,7 @@ async function poll() {
     state = s;
     if (posts.length) {
       if (!firstLoad) posts.forEach(p => fresh.add(p.id));
+      if (!firstLoad && document.hidden) { unseen += posts.length; badge(); }
       feed = feed.concat(posts).slice(-500);
       lastId = posts[posts.length - 1].id;
       if (posts.some(p => p.thread_id === threadShown)) await loadThread();
