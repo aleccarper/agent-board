@@ -1,0 +1,342 @@
+use crate::identity::Seat;
+use crate::store::{BoardRow, DigestLine, PostRow, PresenceRow, ThreadRow};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+// NOTE: hooks call the server on every prompt, so an unreachable server must cost seconds, not minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub struct Remote {
+    base_url: String,
+    agent: ureq::Agent,
+}
+
+pub struct ContextInfo {
+    pub repo: Option<BoardRow>,
+    pub machine: BoardRow,
+}
+
+pub struct ReadResult {
+    pub thread: ThreadRow,
+    pub posts: Vec<PostRow>,
+    pub last_read: i64,
+}
+
+pub enum WaitAction {
+    Sleep,
+    Stop,
+    Wake(Vec<DigestLine>),
+}
+
+impl Remote {
+    pub fn from_env() -> Option<Remote> {
+        let url = std::env::var("AGENT_BOARD_URL").ok()?;
+        let url = url.trim().trim_end_matches('/').to_string();
+        if url.is_empty() {
+            return None;
+        }
+        Some(Remote::new(&url))
+    }
+
+    pub fn new(base_url: &str) -> Remote {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build();
+        Remote { base_url: base_url.trim_end_matches('/').to_string(), agent }
+    }
+
+    fn post(&self, path: &str, body: Value) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        let resp = self
+            .agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        match resp {
+            Ok(ok) => {
+                let text = ok.into_string().context("reading server response")?;
+                serde_json::from_str(&text).with_context(|| format!("parsing JSON from {path}"))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                let msg = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| {
+                        if text.trim().is_empty() {
+                            format!("HTTP {code}")
+                        } else {
+                            text.trim().to_string()
+                        }
+                    });
+                bail!("{msg}");
+            }
+            Err(e) => Err(anyhow!("reaching {}: {e}", self.base_url)),
+        }
+    }
+
+    pub fn context(
+        &self,
+        seat: &Seat,
+        session_id: Option<&str>,
+        status: &str,
+        repo: Option<&(String, String)>,
+    ) -> Result<ContextInfo> {
+        let data = self.post(
+            "/api/v1/context",
+            json!({
+                "seat": seat_json(seat),
+                "session_id": session_id,
+                "status": status,
+                "repo": repo_json(repo),
+            }),
+        )?;
+        let repo = data.get("repo").and_then(parse_board_opt);
+        let machine = parse_board(&data["machine"]).context("missing machine board")?;
+        Ok(ContextInfo { repo, machine })
+    }
+
+    pub fn list_threads(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        board_name: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ThreadRow>> {
+        let data = self.post(
+            "/api/v1/threads",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "board_name": board_name,
+                "limit": limit,
+            }),
+        )?;
+        parse_array(&data["threads"], parse_thread)
+    }
+
+    pub fn read_thread(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        id: i64,
+        mark_read: bool,
+    ) -> Result<ReadResult> {
+        let data = self.post(
+            "/api/v1/thread",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+                "mark_read": mark_read,
+            }),
+        )?;
+        Ok(ReadResult {
+            thread: parse_thread(&data["thread"]).context("missing thread")?,
+            posts: parse_array(&data["posts"], parse_post)?,
+            last_read: data["last_read"].as_i64().unwrap_or(0),
+        })
+    }
+
+    pub fn new_thread(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        board_id: i64,
+        subject: &str,
+        tag: Option<&str>,
+        body: &str,
+    ) -> Result<i64> {
+        let data = self.post(
+            "/api/v1/thread/new",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "board_id": board_id,
+                "subject": subject,
+                "tag": tag,
+                "body": body,
+            }),
+        )?;
+        data["id"].as_i64().context("missing thread id")
+    }
+
+    pub fn reply(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        id: i64,
+        body: &str,
+    ) -> Result<String> {
+        let data = self.post(
+            "/api/v1/thread/reply",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+                "body": body,
+            }),
+        )?;
+        Ok(data["subject"].as_str().unwrap_or("").to_string())
+    }
+
+    pub fn who(&self, seat: &Seat, board_name: Option<&str>) -> Result<Vec<PresenceRow>> {
+        let data = self.post(
+            "/api/v1/who",
+            json!({
+                "seat": seat_json(seat),
+                "board_name": board_name,
+            }),
+        )?;
+        parse_array(&data["sessions"], parse_presence)
+    }
+
+    pub fn digest(&self, seat: &Seat, repo_board: Option<i64>, machine_board: i64) -> Result<Vec<DigestLine>> {
+        let data = self.post(
+            "/api/v1/digest",
+            json!({
+                "seat": seat_json(seat),
+                "repo_board": repo_board,
+                "machine_board": machine_board,
+            }),
+        )?;
+        parse_array(&data["lines"], parse_digest)
+    }
+
+    pub fn note_edit(&self, seat: &Seat) -> Result<()> {
+        self.post("/api/v1/edit", json!({ "seat": seat_json(seat) }))?;
+        Ok(())
+    }
+
+    pub fn take_stop_nudge(&self, seat: &Seat) -> Result<bool> {
+        let data = self.post("/api/v1/nudge/stop", json!({ "seat": seat_json(seat) }))?;
+        Ok(data["nudge"].as_bool().unwrap_or(false))
+    }
+
+    pub fn take_prompt_nudge(&self, seat: &Seat) -> Result<bool> {
+        let data = self.post("/api/v1/nudge/prompt", json!({ "seat": seat_json(seat) }))?;
+        Ok(data["nudge"].as_bool().unwrap_or(false))
+    }
+
+    pub fn wait_poll(
+        &self,
+        session_id: &str,
+        token: &str,
+        claim: bool,
+        seat: &Seat,
+        status: &str,
+        repo: Option<&(String, String)>,
+        repo_board: Option<i64>,
+        machine_board: i64,
+    ) -> Result<WaitAction> {
+        let data = self.post(
+            "/api/v1/wait/poll",
+            json!({
+                "session_id": session_id,
+                "token": token,
+                "claim": claim,
+                "seat": seat_json(seat),
+                "status": status,
+                "repo": repo_json(repo),
+                "repo_board": repo_board,
+                "machine_board": machine_board,
+            }),
+        )?;
+        match data["action"].as_str() {
+            Some("wake") => Ok(WaitAction::Wake(parse_array(&data["lines"], parse_digest)?)),
+            Some("stop") => Ok(WaitAction::Stop),
+            _ => Ok(WaitAction::Sleep),
+        }
+    }
+}
+
+fn seat_json(seat: &Seat) -> Value {
+    json!({
+        "key": seat.key,
+        "name": seat.name,
+        "kind": seat.kind.as_str(),
+    })
+}
+
+fn repo_json(repo: Option<&(String, String)>) -> Value {
+    match repo {
+        Some((key, name)) => json!({ "key": key, "name": name }),
+        None => Value::Null,
+    }
+}
+
+fn parse_array<T>(value: &Value, f: fn(&Value) -> Option<T>) -> Result<Vec<T>> {
+    let arr = value.as_array().context("expected JSON array")?;
+    arr.iter().map(|item| f(item).context("invalid item in response")).collect()
+}
+
+fn parse_board(v: &Value) -> Option<BoardRow> {
+    Some(BoardRow {
+        id: v["id"].as_i64()?,
+        name: v["name"].as_str()?.to_string(),
+        threads: v["threads"].as_i64().unwrap_or(0),
+    })
+}
+
+fn parse_board_opt(v: &Value) -> Option<BoardRow> {
+    if v.is_null() { None } else { parse_board(v) }
+}
+
+fn parse_thread(v: &Value) -> Option<ThreadRow> {
+    Some(ThreadRow {
+        id: v["id"].as_i64()?,
+        board_id: v["board_id"].as_i64()?,
+        board: v["board"].as_str()?.to_string(),
+        subject: v["subject"].as_str()?.to_string(),
+        tag: v["tag"].as_str().map(str::to_string),
+        author: v["author"].as_str()?.to_string(),
+        created_at: v["created_at"].as_i64()?,
+        posts: v["posts"].as_i64()?,
+        last_at: v["last_at"].as_i64()?,
+        last_author: v["last_author"].as_str()?.to_string(),
+        unread: v["unread"].as_i64().unwrap_or(0),
+    })
+}
+
+fn parse_post(v: &Value) -> Option<PostRow> {
+    Some(PostRow {
+        id: v["id"].as_i64()?,
+        thread_id: v["thread_id"].as_i64()?,
+        board: v["board"].as_str()?.to_string(),
+        subject: v["subject"].as_str()?.to_string(),
+        author: v["author"].as_str()?.to_string(),
+        body: v["body"].as_str()?.to_string(),
+        created_at: v["created_at"].as_i64()?,
+        opening: v["opening"].as_bool().unwrap_or(false),
+    })
+}
+
+fn parse_digest(v: &Value) -> Option<DigestLine> {
+    Some(DigestLine {
+        thread_id: v["thread_id"].as_i64()?,
+        board: v["board"].as_str()?.to_string(),
+        subject: v["subject"].as_str()?.to_string(),
+        tag: v["tag"].as_str().map(str::to_string),
+        authors: v["authors"]
+            .as_array()?
+            .iter()
+            .filter_map(|a| a.as_str().map(str::to_string))
+            .collect(),
+        new_posts: v["new_posts"].as_i64()?,
+        mentions_you: v["mentions_you"].as_bool().unwrap_or(false),
+        yours: v["yours"].as_bool().unwrap_or(false),
+    })
+}
+
+fn parse_presence(v: &Value) -> Option<PresenceRow> {
+    Some(PresenceRow {
+        seat_key: v["seat_key"].as_str()?.to_string(),
+        name: v["name"].as_str()?.to_string(),
+        kind: v["kind"].as_str()?.to_string(),
+        board: v["board"].as_str().map(str::to_string),
+        status: v["status"].as_str().unwrap_or("").to_string(),
+    })
+}

@@ -124,6 +124,82 @@ pub fn repo_board(cwd: &Path) -> Option<(String, String)> {
     Some((common.to_string_lossy().into_owned(), name))
 }
 
+/// Like `repo_board`, but derives a machine-independent key from `remote.origin.url` when present
+/// so clones of the same repository on different machines share one board.
+pub fn repo_board_remote(cwd: &Path) -> Option<(String, String)> {
+    let common = cwd.ancestors().find_map(|dir| common_git_dir(&dir.join(".git")))?;
+    let common = common.canonicalize().unwrap_or(common);
+    let name = common.parent()?.file_name()?.to_string_lossy().into_owned();
+    let key = origin_url_key(&common).unwrap_or_else(|| format!("repo:{name}"));
+    Some((key, name))
+}
+
+fn origin_url_key(common_git: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(common_git.join("config")).ok()?;
+    let mut in_origin = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("url") {
+            return normalize_git_url(v.trim());
+        }
+    }
+    None
+}
+
+fn normalize_git_url(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest;
+            break;
+        }
+    }
+    // Drop optional userinfo (user@ or token@) before the host/path separator.
+    if let Some((before_at, after_at)) = s.split_once('@')
+        && !before_at.contains('/')
+    {
+        s = after_at;
+    }
+    let normalized = match s.split_once(':') {
+        Some((host, path)) if !host.contains('/') => {
+            let first = path.split('/').next().unwrap_or("");
+            if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+                // host:port/org/repo — drop port so SSH and HTTPS clones share a board.
+                format!("{host}/{}", path[first.len()..].trim_start_matches('/'))
+            } else {
+                // SCP syntax: host:org/repo.git
+                format!("{host}/{path}")
+            }
+        }
+        _ => s.to_string(),
+    };
+    let normalized = normalized.trim_end_matches('/');
+    let normalized = normalized.strip_suffix(".git").unwrap_or(normalized);
+    let normalized = normalized.trim_end_matches('/').to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+pub fn hostname() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_string();
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".to_string())
+}
+
 fn common_git_dir(dot_git: &Path) -> Option<PathBuf> {
     if dot_git.is_dir() {
         return Some(dot_git.to_path_buf());
@@ -152,4 +228,29 @@ pub fn mentions(text: &str) -> Vec<String> {
     found.sort();
     found.dedup();
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_git_origin_urls_consistently() {
+        assert_eq!(
+            normalize_git_url("https://github.com/org/repo.git").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_url("git@github.com:org/repo.git").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_url("ssh://git@github.com:2222/org/repo").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_url("https://token@github.com/Org/Repo/").as_deref(),
+            Some("github.com/org/repo")
+        );
+    }
 }
