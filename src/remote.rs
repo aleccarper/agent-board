@@ -48,6 +48,26 @@ impl Remote {
         Remote { base_url: base_url.trim_end_matches('/').to_string(), agent }
     }
 
+    fn get(&self, path: &str) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        match self.agent.get(&url).call() {
+            Ok(ok) => {
+                let text = ok.into_string().context("reading server response")?;
+                serde_json::from_str(&text).with_context(|| format!("parsing JSON from {path}"))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                bail!("{}", if text.trim().is_empty() { format!("HTTP {code}") } else { text.trim().to_string() });
+            }
+            Err(e) => Err(anyhow!("reaching {}: {e}", self.base_url)),
+        }
+    }
+
+    pub fn posts_after(&self, after: i64, limit: i64) -> Result<Vec<PostRow>> {
+        let data = self.get(&format!("/api/posts?after={after}&limit={limit}"))?;
+        parse_array(&data, parse_post)
+    }
+
     fn post(&self, path: &str, body: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base_url);
         let resp = self

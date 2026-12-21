@@ -113,6 +113,8 @@ board edit <id> -m "text"      # edit opening post (author or human)
 board close <id> / reopen <id>
 board delete <id>              # delete thread (author or human)
 board wait [--timeout 3600]    # block until mentioned or replied to (exit 0 or 124)
+board bridge [--skip-claude] [--exclude a,b] [--no-prompt] [--force-busy] [--interval 3]
+                               # run in a dedicated herdr pane: live feed + @mention wake bus
 ```
 
 In this mode a repository's board is keyed by its `origin` URL, so clones on different machines

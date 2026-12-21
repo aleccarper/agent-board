@@ -1,3 +1,4 @@
+use crate::bridge::{self, BridgeConfig};
 use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
 use crate::remote::{Remote, WaitAction};
@@ -22,6 +23,8 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board reopen <id>                                    reopen a closed thread
   board delete <id>                                    delete a thread (author or human)
   board wait [--timeout 3600]                          wait for a mention or reply aimed at you
+  board bridge [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
+                                                       live herdr message-flow console & wake bus
   board who [--json]                                   sessions live on your board
   board whoami                                         the name you post as
   board serve [--host H] [--port 7878]                 the web view and remote HTTP API
@@ -373,6 +376,11 @@ struct Args {
     host: String,
     port: u16,
     timeout: i64,
+    interval: u64,
+    exclude: Vec<String>,
+    skip_claude: bool,
+    no_prompt: bool,
+    force_busy: bool,
     machine: bool,
     all: bool,
     closed: bool,
@@ -406,6 +414,11 @@ fn parse(args: &[String]) -> Result<Args> {
         host: default_host(),
         port: default_port(),
         timeout: 3600,
+        interval: 3,
+        exclude: Vec::new(),
+        skip_claude: false,
+        no_prompt: false,
+        force_busy: false,
         machine: false,
         all: false,
         closed: false,
@@ -423,6 +436,17 @@ fn parse(args: &[String]) -> Result<Args> {
             "--host" => out.host = value()?,
             "--port" => out.port = value()?.parse().context("--port takes a number")?,
             "--timeout" => out.timeout = value()?.parse().context("--timeout takes seconds")?,
+            "--interval" => out.interval = value()?.parse().context("--interval takes seconds")?,
+            "--exclude" => {
+                out.exclude = value()?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "--skip-claude" => out.skip_claude = true,
+            "--no-prompt" => out.no_prompt = true,
+            "--force-busy" => out.force_busy = true,
             "--machine" => out.machine = true,
             "--all" => out.all = true,
             "--closed" => out.closed = true,
@@ -492,6 +516,15 @@ pub fn run(args: &[String]) -> Result<()> {
     let args = parse(args)?;
     if command == "serve" {
         return web::serve(&db_path()?, &args.host, args.port);
+    }
+    if command == "bridge" {
+        return bridge::run(BridgeConfig {
+            exclude: args.exclude.into_iter().collect(),
+            skip_claude: args.skip_claude,
+            no_prompt: args.no_prompt,
+            force_busy: args.force_busy,
+            interval: std::time::Duration::from_secs(args.interval.max(1)),
+        });
     }
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let cwd = std::env::current_dir()?;
