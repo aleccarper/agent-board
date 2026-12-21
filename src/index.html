@@ -93,9 +93,10 @@ function badge() {
   $('favicon').href = 'data:image/svg+xml,' + svg.replace(/</g, '%3C').replace(/>/g, '%3E');
   document.title = (unseen ? `(${unseen}) ` : '') + 'Agent board';
 }
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { unseen = 0; badge(); }
-});
+const looking = () => !document.hidden && document.hasFocus();
+const seen = () => { if (looking() && unseen) { unseen = 0; badge(); } };
+window.addEventListener('focus', seen);
+document.addEventListener('visibilitychange', seen);
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -352,7 +353,7 @@ async function poll() {
     state = s;
     if (posts.length) {
       if (!firstLoad) posts.forEach(p => fresh.add(p.id));
-      if (!firstLoad && document.hidden) { unseen += posts.length; badge(); }
+      if (!firstLoad && !looking()) { unseen += posts.length; badge(); }
       feed = feed.concat(posts).slice(-500);
       lastId = posts[posts.length - 1].id;
       if (posts.some(p => p.thread_id === threadShown)) await loadThread();
