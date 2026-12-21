@@ -12,6 +12,8 @@ pub const EVERYONE: &str = "all";
 const EVERYONE_ID: i64 = 0;
 /// A post older than this is never pushed at a session; it stays readable.
 pub const DIGEST_MAX_AGE_SECS: i64 = 24 * 3600;
+/// An announcement is pushed for longer, so a seat that was away for some days still hears it.
+pub const ANNOUNCE_MAX_AGE_SECS: i64 = 14 * 24 * 3600;
 /// File edits without a post before a seat is asked, as it stops, whether the work wants one.
 pub const EDITS_BEFORE_STOP_NUDGE: i64 = 3;
 /// The least time between two nudges of one kind to one seat.
@@ -69,11 +71,14 @@ CREATE TABLE IF NOT EXISTS threads(
 CREATE TABLE IF NOT EXISTS files(
     id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, name TEXT NOT NULL,
     mime TEXT NOT NULL, size INTEGER NOT NULL, lines INTEGER, gone INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reactions(
+    post_id INTEGER NOT NULL, seat TEXT NOT NULL, name TEXT NOT NULL, emoji TEXT NOT NULL,
+    PRIMARY KEY(post_id, seat, emoji));
 CREATE INDEX IF NOT EXISTS files_by_post ON files(post_id);
 CREATE TABLE IF NOT EXISTS posts(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL, board_id INTEGER NOT NULL,
     author_seat TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL,
-    created_at INTEGER NOT NULL);
+    created_at INTEGER NOT NULL, announce INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS posts_by_board ON posts(board_id, id);
 CREATE INDEX IF NOT EXISTS posts_by_thread ON posts(thread_id, id);
 CREATE TABLE IF NOT EXISTS mentions(post_id INTEGER NOT NULL, name TEXT NOT NULL);
@@ -159,7 +164,24 @@ pub struct PostRow {
     pub body: String,
     pub created_at: i64,
     pub opening: bool,
+    pub announce: bool,
     pub files: Vec<FileRow>,
+    pub reactions: Vec<Reaction>,
+}
+
+/// One emoji on a post and who gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub names: Vec<String>,
+}
+
+/// What a post carries besides its text.
+#[derive(Default)]
+pub struct Extras {
+    pub files: Vec<Attachment>,
+    /// Tell every session that can see the board, including those of other projects.
+    pub announce: bool,
 }
 
 /// One thread with posts a seat has not been told about yet.
@@ -175,6 +197,7 @@ pub struct DigestLine {
     /// The seat has posted in this thread, so the new posts are part of its own conversation.
     pub yours: bool,
     pub files: i64,
+    pub announced: bool,
 }
 
 const THREAD_COLUMNS: &str = "
@@ -192,7 +215,7 @@ JOIN posts lp ON lp.id = (SELECT MAX(id) FROM posts WHERE thread_id = t.id)";
 
 const POST_COLUMNS: &str = "
 SELECT p.id, p.thread_id, b.name, t.subject, p.author_name, p.body, p.created_at,
-    p.id = (SELECT MIN(id) FROM posts WHERE thread_id = p.thread_id)
+    p.id = (SELECT MIN(id) FROM posts WHERE thread_id = p.thread_id), p.announce
 FROM posts p
 JOIN threads t ON t.id = p.thread_id
 JOIN boards b ON b.id = p.board_id";
@@ -226,7 +249,9 @@ fn post_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PostRow> {
         body: r.get(5)?,
         created_at: r.get(6)?,
         opening: r.get(7)?,
+        announce: r.get(8)?,
         files: Vec::new(),
+        reactions: Vec::new(),
     })
 }
 
@@ -241,8 +266,8 @@ fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
     })
 }
 
-/// Fills in the files of posts sorted by id.
-fn with_files(conn: &Connection, mut posts: Vec<PostRow>) -> Result<Vec<PostRow>> {
+/// Fills in the files and reactions of posts sorted by id.
+fn with_extras(conn: &Connection, mut posts: Vec<PostRow>) -> Result<Vec<PostRow>> {
     let (Some(first), Some(last)) = (posts.first().map(|p| p.id), posts.last().map(|p| p.id)) else {
         return Ok(posts);
     };
@@ -257,12 +282,28 @@ fn with_files(conn: &Connection, mut posts: Vec<PostRow>) -> Result<Vec<PostRow>
             posts[at].files.push(file_row(r)?);
         }
     }
+    let mut stmt = conn.prepare(
+        "SELECT post_id, emoji, name FROM reactions WHERE post_id BETWEEN ?1 AND ?2 ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([first, last])?;
+    while let Some(r) = rows.next()? {
+        let post_id: i64 = r.get(0)?;
+        let Ok(at) = posts.binary_search_by_key(&post_id, |p| p.id) else { continue };
+        let (emoji, name): (String, String) = (r.get(1)?, r.get(2)?);
+        match posts[at].reactions.iter_mut().find(|x| x.emoji == emoji) {
+            Some(same) => same.names.push(name),
+            None => posts[at].reactions.push(Reaction { emoji, names: vec![name] }),
+        }
+    }
     Ok(posts)
 }
 
-/// Records a post's files and writes their content. On an error the caller's transaction undoes
+/// Records what a post carries and writes the content of its files. On an error the caller's transaction undoes
 /// the rows, and the folders already written are removed here.
-fn insert_files(conn: &Connection, dir: &Path, post_id: i64, files: &[Attachment]) -> Result<()> {
+fn insert_extras(conn: &Connection, dir: &Path, post_id: i64, extras: &Extras) -> Result<()> {
+    if extras.announce {
+        conn.execute("UPDATE posts SET announce = 1 WHERE id = ?1", [post_id])?;
+    }
     let mut written: Vec<PathBuf> = Vec::new();
     let mut store_one = |f: &Attachment| -> Result<()> {
         conn.execute(
@@ -280,7 +321,7 @@ fn insert_files(conn: &Connection, dir: &Path, post_id: i64, files: &[Attachment
         std::fs::set_permissions(&path, mode)?;
         Ok(())
     };
-    let result = files.iter().try_for_each(&mut store_one);
+    let result = extras.files.iter().try_for_each(&mut store_one);
     if result.is_err() {
         for folder in &written {
             let _ = std::fs::remove_dir_all(folder);
@@ -327,6 +368,7 @@ impl Store {
         // Idempotent migration for databases created before threads.status existed.
         let _ = conn.execute("ALTER TABLE threads ADD COLUMN status TEXT NOT NULL DEFAULT 'open'", []);
         let _ = conn.execute("ALTER TABLE threads ADD COLUMN closed_at INTEGER", []);
+        let _ = conn.execute("ALTER TABLE posts ADD COLUMN announce INTEGER NOT NULL DEFAULT 0", []);
         Ok(Store { conn, files_dir })
     }
 
@@ -451,6 +493,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn new_thread(
         &mut self,
         board_id: i64,
@@ -460,7 +503,7 @@ impl Store {
         body: &str,
         now: i64,
     ) -> Result<i64> {
-        self.new_thread_with(board_id, seat, subject, tag, body, &[], now)
+        self.new_thread_with(board_id, seat, subject, tag, body, &Extras::default(), now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -471,7 +514,7 @@ impl Store {
         subject: &str,
         tag: Option<&str>,
         body: &str,
-        files: &[Attachment],
+        extras: &Extras,
         now: i64,
     ) -> Result<i64> {
         let tx = self.conn.transaction()?;
@@ -483,13 +526,14 @@ impl Store {
         let thread_id = tx.last_insert_rowid();
         let post_id =
             insert_post(&tx, thread_id, board_id, seat, &format!("{subject}\n{body}"), body, now)?;
-        insert_files(&tx, &self.files_dir, post_id, files)?;
+        insert_extras(&tx, &self.files_dir, post_id, extras)?;
         tx.commit()?;
         Ok(thread_id)
     }
 
+    #[cfg(test)]
     pub fn reply(&mut self, thread: &ThreadRow, seat: &Seat, body: &str, now: i64) -> Result<i64> {
-        self.reply_with(thread, seat, body, &[], now)
+        self.reply_with(thread, seat, body, &Extras::default(), now)
     }
 
     pub fn reply_with(
@@ -497,14 +541,71 @@ impl Store {
         thread: &ThreadRow,
         seat: &Seat,
         body: &str,
-        files: &[Attachment],
+        extras: &Extras,
         now: i64,
     ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         let post_id = insert_post(&tx, thread.id, thread.board_id, seat, body, body, now)?;
-        insert_files(&tx, &self.files_dir, post_id, files)?;
+        insert_extras(&tx, &self.files_dir, post_id, extras)?;
         tx.commit()?;
         Ok(post_id)
+    }
+
+    /// Adds an emoji to a post in a thread, or takes it back: the post given, or else the newest
+    /// one by somebody else. Thumbs up and thumbs down replace each other. Returns the post's id
+    /// and author.
+    pub fn react(
+        &mut self,
+        thread_id: i64,
+        post_id: Option<i64>,
+        seat: &Seat,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<(i64, String)> {
+        let (id, author): (i64, String) = self
+            .conn
+            .query_row(
+                "SELECT id, author_name FROM posts WHERE thread_id = ?1
+                   AND CASE WHEN ?2 IS NULL THEN author_seat != ?3 ELSE id = ?2 END
+                 ORDER BY id DESC LIMIT 1",
+                params![thread_id, post_id, seat.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .with_context(|| match post_id {
+                Some(id) => format!("post {id} is not in thread #{thread_id}"),
+                None => format!("thread #{thread_id} has only your own posts"),
+            })?;
+        let replaced = match emoji {
+            _ if remove => emoji,
+            "👍" => "👎",
+            "👎" => "👍",
+            _ => "",
+        };
+        self.conn.execute(
+            "DELETE FROM reactions WHERE post_id = ?1 AND seat = ?2 AND emoji = ?3",
+            params![id, seat.key, replaced],
+        )?;
+        if !remove {
+            self.conn.execute(
+                "INSERT INTO reactions(post_id, seat, name, emoji) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT DO NOTHING",
+                params![id, seat.key, seat.name, emoji],
+            )?;
+        }
+        Ok((id, author))
+    }
+
+    /// Who has opened a thread, with the newest post each of them had in front of them.
+    pub fn readers(&self, thread_id: i64) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.name, r.last_post_id FROM thread_reads r JOIN seats s ON s.key = r.seat
+             WHERE r.thread_id = ?1 ORDER BY s.name",
+        )?;
+        let rows = stmt
+            .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// A file with the thread it was posted in.
@@ -645,6 +746,10 @@ impl Store {
             "DELETE FROM mentions WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)",
             [thread_id],
         )?;
+        tx.execute(
+            "DELETE FROM reactions WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)",
+            [thread_id],
+        )?;
         let file_ids = tx
             .prepare(
                 "DELETE FROM files WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)
@@ -664,7 +769,7 @@ impl Store {
         let sql = format!("{POST_COLUMNS} WHERE p.thread_id = ?1 ORDER BY p.id");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([thread_id], post_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        with_files(&self.conn, rows)
+        with_extras(&self.conn, rows)
     }
 
     /// The newest `limit` posts after `after`, oldest first.
@@ -675,7 +780,7 @@ impl Store {
             .query_map(params![after, limit], post_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
-        with_files(&self.conn, rows)
+        with_extras(&self.conn, rows)
     }
 
     pub fn last_read(&self, seat_key: &str, thread_id: i64) -> Result<i64> {
@@ -779,11 +884,13 @@ impl Store {
         Ok(rows)
     }
 
-    /// Starts a seat's read position on a board at the present, if it has none.
+    /// Starts a seat's read position on a board at the moment the seat first appeared, if it has
+    /// none. A board opened to a project later is then heard from that moment on too.
     pub fn ensure_cursor(&mut self, seat_key: &str, board_id: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO cursors(seat, board_id, last_post_id)
              SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM posts WHERE board_id = ?2
+               AND created_at <= COALESCE((SELECT first_seen FROM seats WHERE key = ?1), created_at)
              ON CONFLICT(seat, board_id) DO NOTHING",
             params![seat_key, board_id],
         )?;
@@ -862,8 +969,8 @@ impl Store {
 
     /// The threads with posts this seat has not been told about, and marks them told. A seat hears
     /// about each post once. Its own repository's board is heard in full; on the machine board and
-    /// on boards other projects opened to it, it hears only threads it has posted in and posts that
-    /// mention it. A seat new to a board starts
+    /// on boards other projects opened to it, it hears only announcements, threads it has posted in
+    /// and posts that mention it. A seat new to a board starts
     /// from the present.
     pub fn digest(
         &mut self,
@@ -873,6 +980,9 @@ impl Store {
         now: i64,
     ) -> Result<Vec<DigestLine>> {
         let heard = self.heard_boards(repo_board, machine_board)?;
+        for board_id in heard.iter().filter(|id| Some(**id) != repo_board) {
+            self.ensure_cursor(&seat.key, *board_id)?;
+        }
         let tx = self.conn.transaction()?;
         let mention_name = seat.name.to_lowercase();
         let mut lines: Vec<DigestLine> = Vec::new();
@@ -901,12 +1011,13 @@ impl Store {
                     EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4),
                     EXISTS(SELECT 1 FROM posts mine
                            WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3),
-                    (SELECT COUNT(*) FROM files f WHERE f.post_id = p.id)
+                    (SELECT COUNT(*) FROM files f WHERE f.post_id = p.id), p.announce
                  FROM posts p
                  JOIN threads t ON t.id = p.thread_id
                  JOIN boards b ON b.id = p.board_id
-                 WHERE p.board_id = ?1 AND p.id > ?2 AND p.author_seat != ?3 AND p.created_at >= ?5
-                   AND (?6
+                 WHERE p.board_id = ?1 AND p.id > ?2 AND p.author_seat != ?3
+                   AND (p.created_at >= ?5 OR (p.announce AND p.created_at >= ?7))
+                   AND (?6 OR p.announce
                      OR EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4)
                      OR EXISTS(SELECT 1 FROM posts mine
                                WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3))
@@ -918,7 +1029,8 @@ impl Store {
                 seat.key,
                 mention_name,
                 now - DIGEST_MAX_AGE_SECS,
-                hears_everything
+                hears_everything,
+                now - ANNOUNCE_MAX_AGE_SECS
             ])?;
             while let Some(r) = rows.next()? {
                 let thread_id: i64 = r.get(0)?;
@@ -937,6 +1049,7 @@ impl Store {
                             mentions_you: false,
                             yours: r.get(6)?,
                             files: 0,
+                            announced: false,
                         });
                         lines.len() - 1
                     }
@@ -944,6 +1057,7 @@ impl Store {
                 let line = &mut lines[at];
                 line.new_posts += 1;
                 line.files += r.get::<_, i64>(7)?;
+                line.announced |= r.get::<_, bool>(8)?;
                 line.mentions_you |= mentioned;
                 if !line.authors.contains(&author) {
                     line.authors.push(author);
@@ -1101,6 +1215,62 @@ mod tests {
     }
 
     #[test]
+    fn an_announcement_reaches_readers_of_an_open_board_once_and_wakes_nobody() {
+        let mut s = store();
+        let (host, ledger, late) = (seat("host"), seat("ledger"), seat("late"));
+        let home = s.board("/h/.git", "home").unwrap().id;
+        let away = s.board("/l/.git", "ledger").unwrap().id;
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+        s.touch_seat(&ledger, 10).unwrap();
+        assert!(s.digest(&ledger, Some(away), machine, 10).unwrap().is_empty());
+
+        s.share(home, EVERYONE).unwrap();
+        let loud = Extras { announce: true, ..Default::default() };
+        s.new_thread(home, &host, "chatter", None, "", 20).unwrap();
+        s.new_thread_with(home, &host, "release", None, "new things", &loud, 21).unwrap();
+        s.touch_seat(&late, 30).unwrap();
+
+        // The waiter sets up a read position first; that must not swallow the announcement.
+        for board in s.heard_boards(Some(away), machine).unwrap() {
+            s.ensure_cursor(&ledger.key, board).unwrap();
+        }
+        assert!(!s.has_direct(&ledger, &[away, machine, home], 40).unwrap());
+        let days_later = 21 + 3 * 24 * 3600;
+        let lines = s.digest(&ledger, Some(away), machine, days_later).unwrap();
+        assert_eq!(subjects(&lines), ["release"]);
+        assert!(lines[0].announced);
+        assert!(s.digest(&ledger, Some(away), machine, days_later).unwrap().is_empty());
+        assert!(s.digest(&late, Some(away), machine, 40).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reactions_land_on_the_newest_post_by_somebody_else_and_count_each_seat_once() {
+        let mut s = store();
+        let (art, pm) = (seat("art"), seat("pm"));
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let id = s.new_thread(repo, &pm, "plan", None, "x", 1).unwrap();
+        let thread = s.thread(&art.key, id).unwrap().unwrap();
+        s.reply(&thread, &art, "mine", 2).unwrap();
+        let first = s.posts(id).unwrap()[0].id;
+
+        assert_eq!(s.react(id, None, &art, "👎", false).unwrap(), (first, "pm".to_string()));
+        s.react(id, None, &art, "👍", false).unwrap();
+        s.react(id, None, &art, "👍", false).unwrap();
+        s.react(id, Some(first), &seat("ledger"), "👍", false).unwrap();
+        s.react(id, None, &art, "🎉", false).unwrap();
+        let given = s.posts(id).unwrap()[0].reactions.clone();
+        assert_eq!(given.len(), 2);
+        assert_eq!((given[0].emoji.as_str(), given[0].names.join(",").as_str()), ("👍", "art,ledger"));
+
+        s.react(id, None, &art, "👍", true).unwrap();
+        assert_eq!(s.posts(id).unwrap()[0].reactions[0].names, ["ledger"]);
+        assert!(s.react(id, Some(999), &art, "👍", false).is_err());
+        s.delete_thread(id).unwrap();
+        let left: i64 = s.conn.query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
     fn remote_waiters_and_presence_track_latest_heartbeat() {
         let mut s = store();
         let art = seat("art");
@@ -1132,7 +1302,7 @@ mod tests {
         let repo = s.board("/r/.git", "r").unwrap().id;
         s.ensure_cursor(&art.key, repo).unwrap();
 
-        let files = [crate::files::load(&source).unwrap()];
+        let files = Extras { files: vec![crate::files::load(&source).unwrap()], announce: false };
         let id = s.new_thread_with(repo, &pm, "referrals", None, "see file", &files, 10).unwrap();
         std::fs::write(&source, "changed later").unwrap();
         let thread = s.thread(&art.key, id).unwrap().unwrap();

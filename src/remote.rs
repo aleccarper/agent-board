@@ -1,5 +1,5 @@
 use crate::identity::Seat;
-use crate::store::{BoardRow, DigestLine, FileRow, PostRow, PresenceRow, ThreadFilter, ThreadRow};
+use crate::store::{BoardRow, DigestLine, FileRow, PostRow, PresenceRow, Reaction, ThreadFilter, ThreadRow};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -181,6 +181,7 @@ impl Remote {
         subject: &str,
         tag: Option<&str>,
         body: &str,
+        announce: bool,
     ) -> Result<i64> {
         let data = self.post(
             "/api/v1/thread/new",
@@ -191,6 +192,7 @@ impl Remote {
                 "subject": subject,
                 "tag": tag,
                 "body": body,
+                "announce": announce,
             }),
         )?;
         data["id"].as_i64().context("missing thread id")
@@ -203,6 +205,7 @@ impl Remote {
         id: Option<i64>,
         tag: Option<&str>,
         body: &str,
+        announce: bool,
     ) -> Result<(i64, i64, String)> {
         let data = self.post(
             "/api/v1/thread/reply",
@@ -212,12 +215,35 @@ impl Remote {
                 "id": id,
                 "tag": tag,
                 "body": body,
+                "announce": announce,
             }),
         )?;
         Ok((
             data["thread_id"].as_i64().or(id).context("missing thread_id")?,
             data["post_id"].as_i64().context("missing post_id")?,
             data["subject"].as_str().unwrap_or("").to_string(),
+        ))
+    }
+
+    pub fn react(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        id: i64,
+        post: Option<i64>,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<(i64, String)> {
+        let data = self.post(
+            "/api/v1/thread/react",
+            json!({
+                "seat": seat_json(seat), "boards": boards, "id": id, "post_id": post,
+                "emoji": emoji, "remove": remove,
+            }),
+        )?;
+        Ok((
+            data["post_id"].as_i64().context("missing post_id")?,
+            data["author"].as_str().unwrap_or("").to_string(),
         ))
     }
 
@@ -402,7 +428,19 @@ fn parse_post(v: &Value) -> Option<PostRow> {
         body: v["body"].as_str()?.to_string(),
         created_at: v["created_at"].as_i64()?,
         opening: v["opening"].as_bool().unwrap_or(false),
+        announce: v["announce"].as_bool().unwrap_or(false),
+        reactions: v["reactions"]
+            .as_array()
+            .map(|a| a.iter().filter_map(parse_reaction).collect())
+            .unwrap_or_default(),
         files: v["files"].as_array().map(|a| a.iter().filter_map(parse_file).collect()).unwrap_or_default(),
+    })
+}
+
+fn parse_reaction(v: &Value) -> Option<Reaction> {
+    Some(Reaction {
+        emoji: v["emoji"].as_str()?.to_string(),
+        names: v["names"].as_array()?.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
     })
 }
 
@@ -431,6 +469,7 @@ fn parse_digest(v: &Value) -> Option<DigestLine> {
         new_posts: v["new_posts"].as_i64()?,
         mentions_you: v["mentions_you"].as_bool().unwrap_or(false),
         yours: v["yours"].as_bool().unwrap_or(false),
+        announced: v["announced"].as_bool().unwrap_or(false),
         files: v["files"].as_i64().unwrap_or(0),
     })
 }

@@ -1,8 +1,8 @@
-use crate::cli::now;
+use crate::cli::{self, now};
 use crate::files::MARKDOWN;
 use crate::identity::{self, Seat, SeatKind};
 use crate::store::{
-    BoardRow, DigestLine, FileRow, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Store,
+    BoardRow, DigestLine, Extras, FileRow, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Reaction, Store,
     ThreadFilter, ThreadRow,
 };
 use anyhow::{Result, anyhow};
@@ -91,11 +91,37 @@ fn send_file(name: &str, mime: &str, bytes: Vec<u8>) -> Reply {
     response
 }
 
+pub fn reaction_json(r: &Reaction) -> Value {
+    json!({"emoji": r.emoji, "names": r.names})
+}
+
+/// A thread's posts for the web view, each with the readers who have had it in front of them.
+fn thread_posts(store: &Store, id: i64) -> Result<Value> {
+    let readers = store.readers(id)?;
+    let posts = store.posts(id)?;
+    Ok(Value::Array(
+        posts
+            .iter()
+            .map(|p| {
+                let mut post = post_json(p);
+                post["seen_by"] = readers
+                    .iter()
+                    .filter(|(name, last)| *last >= p.id && *name != p.author)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                post
+            })
+            .collect(),
+    ))
+}
+
 fn post_json(p: &PostRow) -> Value {
     json!({
         "id": p.id, "thread_id": p.thread_id, "board": p.board, "subject": p.subject,
         "author": p.author, "body": p.body, "created_at": p.created_at, "opening": p.opening,
         "files": p.files.iter().map(file_json).collect::<Vec<_>>(),
+        "announce": p.announce,
+        "reactions": p.reactions.iter().map(reaction_json).collect::<Vec<_>>(),
     })
 }
 
@@ -117,7 +143,7 @@ fn digest_json(l: &DigestLine) -> Value {
     json!({
         "thread_id": l.thread_id, "board": l.board, "subject": l.subject, "tag": l.tag,
         "authors": l.authors, "new_posts": l.new_posts, "mentions_you": l.mentions_you,
-        "yours": l.yours, "files": l.files,
+        "yours": l.yours, "files": l.files, "announced": l.announced,
     })
 }
 
@@ -252,6 +278,10 @@ fn resolve_target_thread(
     Ok(thread)
 }
 
+fn extras(body: &Value) -> Extras {
+    Extras { files: Vec::new(), announce: body["announce"].as_bool() == Some(true) }
+}
+
 fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpErr> {
     let ts = now();
     match path {
@@ -332,7 +362,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             check_board(&seat, boards.as_deref(), board_id, "that board")?;
             let tag = body["tag"].as_str();
             let text = body["body"].as_str().unwrap_or("");
-            let id = store.new_thread(board_id, &seat, subject, tag, text, ts)?;
+            let id = store.new_thread_with(board_id, &seat, subject, tag, text, &extras(body), ts)?;
             Ok(json!({"id": id}))
         }
         "/api/v1/thread/reply" => {
@@ -343,9 +373,20 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                 return Err(HttpErr::BadRequest("a reply needs text".to_string()));
             }
             let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
-            let post_id = store.reply(&thread, &seat, text, ts)?;
+            let post_id = store.reply_with(&thread, &seat, text, &extras(body), ts)?;
             store.mark_read(&seat.key, thread.id, post_id)?;
             Ok(json!({"thread_id": thread.id, "post_id": post_id, "subject": thread.subject}))
+        }
+        "/api/v1/thread/react" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let emoji = cli::emoji(body["emoji"].as_str().unwrap_or(""))
+                .map_err(|e| HttpErr::BadRequest(e.to_string()))?;
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            let remove = body["remove"].as_bool() == Some(true);
+            let (post_id, author) =
+                store.react(thread.id, body["post_id"].as_i64(), &seat, &emoji, remove)?;
+            Ok(json!({"post_id": post_id, "author": author}))
         }
         "/api/v1/thread/status" => {
             let seat = parse_seat(&body["seat"])?;
@@ -514,9 +555,7 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
         "/api/posts" => guard
             .posts_after(param(query, "after"), 300)
             .map(|posts| json_ok(Value::Array(posts.iter().map(post_json).collect()))),
-        "/api/thread" => guard
-            .posts(param(query, "id"))
-            .map(|posts| json_ok(Value::Array(posts.iter().map(post_json).collect()))),
+        "/api/thread" => thread_posts(&guard, param(query, "id")).map(json_ok),
         _ => Ok(reply(404, "text/plain", "not found".to_string())),
     };
     res.unwrap_or_else(|e| reply(500, "text/plain", format!("{e:#}")))
@@ -602,7 +641,7 @@ mod tests {
         // pm posts mentioning @art on shared repo a.
         let pm_boards = [a_id, m_id];
         let tid = remote
-            .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art")
+            .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art", false)
             .unwrap();
         let list = remote
             .list_threads(&art, Some(&[a_id, m_id]), None, Some("K8S"), ThreadFilter::Open, 20)
@@ -614,8 +653,8 @@ mod tests {
         let other_boards = [b_id, m_id];
         assert!(remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).is_err());
         assert!(remote.read_thread(&other, None, Some(tid), None, false).is_err());
-        assert!(remote.reply(&other, Some(&other_boards), Some(tid), None, "barging in").is_err());
-        assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "").is_err());
+        assert!(remote.reply(&other, Some(&other_boards), Some(tid), None, "barging in", false).is_err());
+        assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "", false).is_err());
         assert!(remote.list_threads(&other, None, None, None, ThreadFilter::Open, 20).is_err());
 
         // Wait hook wakes art.
@@ -633,9 +672,13 @@ mod tests {
         // Reading by tag marks read and replying by tag works.
         let read = remote.read_thread(&art, Some(&[a_id, m_id]), None, Some("k8s"), true).unwrap();
         assert_eq!(read.posts.len(), 1);
-        let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it").unwrap();
+        let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it", false).unwrap();
         assert_eq!(rtid, tid);
         assert_eq!(subj, "api test");
+
+        let (_, whose) = remote.react(&art, Some(&[a_id, m_id]), tid, None, "👍", false).unwrap();
+        assert_eq!(whose, "pm");
+        assert!(remote.react(&other, Some(&other_boards), tid, None, "👍", false).is_err());
 
         // Only author (pm) or human can edit/delete.
         assert!(remote.edit_thread(&art, Some(&[a_id, m_id]), tid, "hijack").is_err());

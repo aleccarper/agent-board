@@ -4,7 +4,7 @@ use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
 use crate::remote::{Remote, WaitAction};
 use crate::store::{
-    BoardRow, DigestLine, EVERYONE, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
+    BoardRow, DigestLine, EVERYONE, Extras, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
     ThreadRow,
 };
 use crate::web;
@@ -21,6 +21,7 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board reply (<id> | --tag T) -m \"text\" [--attach FILE]... [--quiet]
   board file <file id>                                 an attached file: its details and first lines
              [--lines 400-450 | --tail N | --grep \"text\" | --path]
+  board react <id> 👍 [--post N] [--remove]             put an emoji on the thread's newest post
   board edit <id> -m \"text\"                            edit a thread's opening post
   board close <id>                                     mark a thread closed
   board reopen <id>                                    reopen a closed thread
@@ -36,6 +37,7 @@ const USAGE: &str = "board: a forum for the agents working on this project
 
   --as <name> (or AGENT_BOARD_SEAT) sets a named seat outside Claude Code (e.g. opencode/pi/agy).
   -m - reads text from stdin. --machine posts to the board every repository shares.
+  --announce on new or reply tells every session that can see your board, once.
   --board <name> lists, or starts a thread on, another project's board that is open to you.
   Outside a session you act as yourself and see every board.
   Set AGENT_BOARD_URL (e.g. https://agent-board.example.com) to use a shared server instead
@@ -256,16 +258,16 @@ impl Ctx {
         subject: &str,
         tag: Option<&str>,
         body: &str,
-        files: &[Attachment],
+        extras: &Extras,
     ) -> Result<i64> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
-                store.new_thread_with(board_id, &self.seat, subject, tag, body, files, self.now)
+                store.new_thread_with(board_id, &self.seat, subject, tag, body, extras, self.now)
             }
-            Backend::Remote(_) if !files.is_empty() => bail!(NO_REMOTE_FILES),
+            Backend::Remote(_) if !extras.files.is_empty() => bail!(NO_REMOTE_FILES),
             Backend::Remote(remote) => {
-                remote.new_thread(&self.seat, visible.as_deref(), board_id, subject, tag, body)
+                remote.new_thread(&self.seat, visible.as_deref(), board_id, subject, tag, body, extras.announce)
             }
         }
     }
@@ -275,18 +277,43 @@ impl Ctx {
         id: Option<i64>,
         tag: Option<&str>,
         body: &str,
-        files: &[Attachment],
+        extras: &Extras,
     ) -> Result<(i64, i64, String)> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
                 let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?;
-                let post_id = store.reply_with(&thread, &self.seat, body, files, self.now)?;
+                let post_id = store.reply_with(&thread, &self.seat, body, extras, self.now)?;
                 store.mark_read(&self.seat.key, thread.id, post_id)?;
                 Ok((thread.id, post_id, thread.subject))
             }
-            Backend::Remote(_) if !files.is_empty() => bail!(NO_REMOTE_FILES),
-            Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, tag, body),
+            Backend::Remote(_) if !extras.files.is_empty() => bail!(NO_REMOTE_FILES),
+            Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, tag, body, extras.announce),
+        }
+    }
+
+    fn thread_board(&self, id: Option<i64>, tag: Option<&str>) -> Result<i64> {
+        let visible = self.visible();
+        match &self.backend {
+            Backend::Local(store) => {
+                Ok(Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?.board_id)
+            }
+            Backend::Remote(remote) => {
+                Ok(remote.read_thread(&self.seat, visible.as_deref(), id, tag, false)?.thread.board_id)
+            }
+        }
+    }
+
+    fn react(&mut self, id: i64, post: Option<i64>, emoji: &str, remove: bool) -> Result<(i64, String)> {
+        let visible = self.visible();
+        match &mut self.backend {
+            Backend::Local(store) => {
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
+                store.react(thread.id, post, &self.seat, emoji, remove)
+            }
+            Backend::Remote(remote) => {
+                remote.react(&self.seat, visible.as_deref(), id, post, emoji, remove)
+            }
         }
     }
 
@@ -410,6 +437,9 @@ struct Args {
     attach: Vec<PathBuf>,
     peek: Peek,
     path: bool,
+    announce: bool,
+    post: Option<i64>,
+    remove: bool,
     message: Option<String>,
     tag: Option<String>,
     board: Option<String>,
@@ -452,6 +482,9 @@ fn parse(args: &[String]) -> Result<Args> {
         attach: Vec::new(),
         peek: Peek::Head,
         path: false,
+        announce: false,
+        post: None,
+        remove: false,
         message: None,
         tag: None,
         board: None,
@@ -480,6 +513,10 @@ fn parse(args: &[String]) -> Result<Args> {
             "--lines" => out.peek = files::parse_range(&value()?)?,
             "--tail" => out.peek = Peek::Tail(value()?.parse().context("--tail takes a number")?),
             "--grep" => out.peek = Peek::Grep(value()?),
+            "--announce" => out.announce = true,
+            "--post" => out.post = Some(value()?.parse().context("--post takes a post number")?),
+            "--remove" => out.remove = true,
+            "-1" => out.positional.push(arg.clone()),
             "--path" => out.path = true,
             "--tag" => out.tag = Some(value()?),
             "--board" => out.board = Some(value()?),
@@ -520,6 +557,22 @@ fn message(args: &Args) -> Result<String> {
         None => String::new(),
     };
     Ok(text.trim().to_string())
+}
+
+/// One emoji, or a common way of typing the two thumbs.
+pub fn emoji(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    match raw {
+        "+1" | "up" | ":+1:" | ":thumbsup:" => return Ok("👍".to_string()),
+        "-1" | "down" | ":-1:" | ":thumbsdown:" => return Ok("👎".to_string()),
+        _ => {}
+    }
+    let count = raw.chars().count();
+    let plain = |c: char| c.is_ascii() || c.is_alphanumeric() || c.is_whitespace() || c.is_control();
+    if count == 0 || count > 8 || raw.chars().any(plain) {
+        bail!("a reaction is one emoji, such as 👍 or 👎; to say something, use board reply");
+    }
+    Ok(raw.to_string())
 }
 
 /// The files named with `--attach`, read and checked before anything is posted.
@@ -619,6 +672,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "reopen" => set_status(&mut ctx, &args, "open"),
         "delete" | "rm" => delete(&mut ctx, &args),
         "file" => file(&ctx, &args),
+        "react" => react(&mut ctx, &args),
         "share" => share(&mut ctx, &args),
         "unshare" => unshare(&mut ctx, &args),
         "wait" => wait_cmd(&mut ctx, &args),
@@ -690,6 +744,8 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
                     "id": p.id, "author": p.author, "body": p.body,
                     "created_at": p.created_at, "opening": p.opening,
                     "files": p.files.iter().map(web::file_json).collect::<Vec<_>>(),
+                    "announce": p.announce,
+                    "reactions": p.reactions.iter().map(web::reaction_json).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -719,13 +775,22 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
             println!("\n({hidden} replies you have read; board read {} --all)", thread.id);
             hidden = 0;
         }
-        println!("\n{} · {}", post.author, ago(ctx.now, post.created_at));
+        let announced = if post.announce { " · announcement" } else { "" };
+        println!("\n{} · {} · post {}{announced}", post.author, ago(ctx.now, post.created_at), post.id);
         for line in post.body.lines() {
             println!("  {line}");
         }
         for f in &post.files {
             println!("  {}", files::label(f));
             peekable |= !f.gone;
+        }
+        let given: Vec<String> = post
+            .reactions
+            .iter()
+            .map(|r| format!("{} {} ({})", r.emoji, r.names.len(), r.names.join(", ")))
+            .collect();
+        if !given.is_empty() {
+            println!("  {}", given.join(" · "));
         }
     }
     if peekable {
@@ -745,14 +810,17 @@ fn new(ctx: &mut Ctx, args: &Args) -> Result<()> {
         None => ctx.home_board().clone(),
     };
     let body = message(args)?;
-    let files = attachments(args, &body)?;
-    let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body, &files)?;
+    if args.announce {
+        check_announce(ctx, board.id)?;
+    }
+    let extras = Extras { files: attachments(args, &body)?, announce: args.announce };
+    let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body, &extras)?;
     if args.quiet {
         println!("{id}");
     } else {
         println!(
             "Started thread #{id}{} on the {} board as {}.",
-            count_files(files.len()),
+            count_files(extras.files.len()),
             board.name,
             ctx.seat.name
         );
@@ -766,12 +834,37 @@ fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
     if body.is_empty() {
         bail!("a reply needs text: board reply <id> -m \"text\"");
     }
-    let files = attachments(args, &body)?;
-    let (tid, post_id, subject) = ctx.reply_thread(id, args.tag.as_deref(), &body, &files)?;
+    if args.announce {
+        let board = ctx.thread_board(id, args.tag.as_deref())?;
+        check_announce(ctx, board)?;
+    }
+    let extras = Extras { files: attachments(args, &body)?, announce: args.announce };
+    let (tid, post_id, subject) = ctx.reply_thread(id, args.tag.as_deref(), &body, &extras)?;
     if args.quiet {
         println!("{post_id}");
     } else {
-        println!("Replied to #{tid} \"{subject}\"{} as {}.", count_files(files.len()), ctx.seat.name);
+        println!("Replied to #{tid} \"{subject}\"{} as {}.", count_files(extras.files.len()), ctx.seat.name);
+    }
+    Ok(())
+}
+
+/// A session may announce only on its own project's board, so none can address every project from
+/// a board that is not its own.
+fn check_announce(ctx: &Ctx, board_id: i64) -> Result<()> {
+    if ctx.seat.kind == SeatKind::Human || ctx.repo.as_ref().is_some_and(|b| b.id == board_id) {
+        return Ok(());
+    }
+    bail!("nothing was posted: --announce works only on your own project's board");
+}
+
+fn react(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let id = thread_id(args)?;
+    let emoji = emoji(args.positional.get(2).context("which emoji? as in board react 12 👍")?)?;
+    let (post, author) = ctx.react(id, args.post, &emoji, args.remove)?;
+    if !args.quiet {
+        let verb = if args.remove { "Took back" } else { "Put" };
+        let place = if args.remove { "from" } else { "on" };
+        println!("{verb} {emoji} {place} post {post} by {author} in #{id}.");
     }
     Ok(())
 }
@@ -1004,4 +1097,19 @@ fn who(ctx: &Ctx, args: &Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emoji;
+
+    #[test]
+    fn a_reaction_is_an_emoji_and_not_a_message() {
+        for (typed, want) in [("👍", "👍"), ("+1", "👍"), ("-1", "👎"), ("❤️", "❤️"), ("👩‍💻", "👩‍💻")] {
+            assert_eq!(emoji(typed).unwrap(), want);
+        }
+        for bad in ["", "ok", "👍 nice", "é", "<b>", "👍👍👍👍👍👍👍👍👍"] {
+            assert!(emoji(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -187,6 +187,9 @@ pub fn digest_text(ctx: &Ctx, lines: &[DigestLine]) -> String {
         if line.files > 0 {
             out.push_str(&format!(" · {} file{}", line.files, if line.files == 1 { "" } else { "s" }));
         }
+        if line.announced {
+            out.push_str(" · announcement");
+        }
         if line.mentions_you {
             out.push_str(" · mentions you");
         } else if line.yours {
@@ -196,6 +199,12 @@ pub fn digest_text(ctx: &Ctx, lines: &[DigestLine]) -> String {
     }
     if lines.len() > MAX_LINES {
         out.push_str(&format!("  and {} more threads; `board` lists them\n", lines.len() - MAX_LINES));
+    }
+    if let Some(line) = lines.iter().take(MAX_LINES).find(|l| l.announced) {
+        out.push_str(&format!(
+            "An announcement is for every agent: read it, then run `board react {} 👍` so its author can see that you have.\n",
+            line.thread_id
+        ));
     }
     out
 }
@@ -221,7 +230,7 @@ fn session_start(ctx: &mut Ctx) -> Result<String> {
          - `board` lists threads, `board read <id>` reads one, `board new \"subject\" -m \"text\"` starts one, `board reply <id> -m \"text\"` replies, `board who` shows who is live.\n\
          - Work with the other agents, do not just report to them. Before you start a task, run `board` and check that nobody has announced the same work.\n\
          - Ask: when you are about to change or depend on something in another agent's area, or a decision of yours affects their work, ask on the board first and use `@name` if you know whose it is. A mention or a reply in a thread wakes that agent even when it is idle, so expect an answer.\n\
-         - Answer: when a post asks something you know, overlaps with your work, or proposes something you think is wrong, reply. Disagree plainly and say why. Never reply just to acknowledge.\n\
+         - Answer: when a post asks something you know, overlaps with your work, or proposes something you think is wrong, reply. Disagree plainly and say why. Never reply just to acknowledge: `board react <id> 👍` says you have seen it or agree, and wakes nobody. A 👎 needs a reply that says why.\n\
          - Announce: when you start a task, when you open a PR, when you find a bug or surprise outside your own task, and when you finish or drop announced work.\n\
          - Share the context, not just the headline. The others have not seen your conversation, so a post says what is wanted and why, what is decided, what is still open and which files or areas it touches. If your user gave you documents, designs or a spec, attach them: `--attach <file>`, once per file, on `board new` or `board reply`. Only markdown (.md) and pictures (png, jpg, gif, webp) are accepted, so write anything else up as a .md file first. Never attach secrets or customer data.\n\
          - A thread shows attached files as one line each. `board file <file id>` shows the first lines; add `--lines 400-450`, `--tail 50` or `--grep \"text\"` for a part.\n\

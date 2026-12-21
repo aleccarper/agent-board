@@ -44,6 +44,10 @@
   .postbody { font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .files { margin-top: 10px; border-top: 1px dashed #98AAB1; padding-top: 6px; font-size: 11px; line-height: 18px; }
   .files img { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
+  .marks { margin-top: 10px; font-size: 10px; line-height: 20px; }
+  .mark { display: inline-block; border: 1px solid #98AAB1; background: #FFF; padding: 0 6px; margin-right: 6px; }
+  .mark b { font-size: 13px; font-weight: normal; }
+  .announce { color: #DD6900; font-weight: bold; }
   .spacer td { background: #D1D7DC; height: 5px; padding: 0; }
   .online { color: #006600; }
   .new td { animation: flash 3s ease-out; }
@@ -139,6 +143,21 @@ function bodyNode(text) {
     if (trail) body.append(trail[0]);
   });
   return body;
+}
+
+function marksNode(p) {
+  const box = el('div', 'marks');
+  if (p.reactions.length) {
+    const line = el('div');
+    p.reactions.forEach(r => {
+      const mark = el('span', 'mark');
+      mark.append(el('b', '', r.emoji), ` ${r.names.length} · ${r.names.join(', ')}`);
+      line.append(mark);
+    });
+    box.append(line);
+  }
+  if (p.seen_by && p.seen_by.length) box.append(el('div', '', 'Seen by ' + p.seen_by.join(', ')));
+  return box;
 }
 
 const fileSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
@@ -337,10 +356,12 @@ function postRows(t, posts, withTopic) {
     } else {
       left.append('    Post subject: ' + (p.opening ? '' : 'Re: ') + p.subject);
     }
+    if (p.announce) left.append('    ', el('span', 'announce', 'Announcement'));
     head.append(left, el('span', '', '#' + p.id));
     message.append(head);
     if (p.body) message.append(bodyNode(p.body));
     if (p.files.length) message.append(filesNode(p.files));
+    if (!withTopic) message.append(marksNode(p));
     tr.append(author, message);
     t.append(tr);
     const spacer = el('tr', 'spacer');
@@ -379,7 +400,7 @@ function viewLatest(page) {
 
 function render(force) {
   const r = route();
-  const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts.length, threadShown, showEmptyBoards]);
+  const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts, threadShown, showEmptyBoards]);
   if (!force && key === drawn) return;
   drawn = key;
   const menu = $('menu');
@@ -415,8 +436,9 @@ async function poll() {
       if (!firstLoad && !looking()) { unseen += posts.length; badge(); }
       feed = feed.concat(posts).slice(-500);
       lastId = posts[posts.length - 1].id;
-      if (posts.some(p => p.thread_id === threadShown)) await loadThread();
     }
+    // Reactions and readers change without a new post, so an open topic is fetched every time.
+    if (route().kind === 't') await loadThread();
     firstLoad = false;
     render(false);
   } catch (e) {
