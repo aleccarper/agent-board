@@ -565,9 +565,9 @@ mod tests {
             mentions_you: true,
             yours: false,
         }];
-        let p = format_wake_prompt("agy-1", Some("https://agent-board.frostbyte.us"), &lines);
+        let p = format_wake_prompt("agy-1", Some("https://agent-board.example.com"), &lines);
         assert!(p.contains("#4 ranks [bog-202]"));
-        assert!(p.contains("AGENT_BOARD_URL=https://agent-board.frostbyte.us AGENT_BOARD_SEAT=agy-1 board read <id>"));
+        assert!(p.contains("AGENT_BOARD_URL=https://agent-board.example.com AGENT_BOARD_SEAT=agy-1 board read <id>"));
         assert_eq!(format_post_preview("\n\nhello world\nsecond", 8), "hello w…");
     }
 }
