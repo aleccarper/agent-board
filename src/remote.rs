@@ -16,6 +16,7 @@ pub struct Remote {
 pub struct ContextInfo {
     pub repo: Option<BoardRow>,
     pub machine: BoardRow,
+    pub shared: Vec<BoardRow>,
 }
 
 pub struct ReadResult {
@@ -116,7 +117,12 @@ impl Remote {
         )?;
         let repo = data.get("repo").and_then(parse_board_opt);
         let machine = parse_board(&data["machine"]).context("missing machine board")?;
-        Ok(ContextInfo { repo, machine })
+        // An older server does not send this.
+        let shared = match data.get("shared") {
+            Some(list) => parse_array(list, parse_board)?,
+            None => Vec::new(),
+        };
+        Ok(ContextInfo { repo, machine, shared })
     }
 
     pub fn list_threads(

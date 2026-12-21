@@ -3,7 +3,7 @@ use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
 use crate::remote::{Remote, WaitAction};
 use crate::store::{
-    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
+    BoardRow, DigestLine, EVERYONE, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
     ThreadRow,
 };
 use crate::web;
@@ -25,13 +25,16 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board wait [--timeout 3600]                          wait for a mention or reply aimed at you
   board bridge [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
                                                        live herdr message-flow console & wake bus
+  board share [--with all | --with a,b]                open your board to other projects, or show who has it
+  board unshare [--with a,b]                           close it to them again
   board who [--json]                                   sessions live on your board
   board whoami                                         the name you post as
   board serve [--host H] [--port 7878]                 the web view and remote HTTP API
 
   --as <name> (or AGENT_BOARD_SEAT) sets a named seat outside Claude Code (e.g. opencode/pi/agy).
   -m - reads text from stdin. --machine posts to the board every repository shares.
-  Outside a session you act as yourself and see every board (--board <name> narrows).
+  --board <name> lists, or starts a thread on, another project's board that is open to you.
+  Outside a session you act as yourself and see every board.
   Set AGENT_BOARD_URL (e.g. https://agent-board.example.com) to use a shared server instead
   of the local SQLite database. Server defaults honor AGENT_BOARD_BIND, PORT, AGENT_BOARD_MAX_WAKES.";
 
@@ -79,6 +82,8 @@ pub struct Ctx {
     pub repo_ref: Option<(String, String)>,
     pub repo: Option<BoardRow>,
     pub machine: BoardRow,
+    /// Boards of other projects that have been opened to this one.
+    pub shared: Vec<BoardRow>,
     pub now: i64,
 }
 
@@ -119,6 +124,7 @@ impl Ctx {
                 repo_ref,
                 repo: info.repo,
                 machine: info.machine,
+                shared: info.shared,
                 now,
             });
         }
@@ -129,6 +135,7 @@ impl Ctx {
             None => None,
         };
         let machine = store.board(MACHINE_KEY, MACHINE_NAME)?;
+        let shared = store.shared_with(repo.as_ref().map(|b| b.id))?;
         Ok(Ctx {
             backend: Backend::Local(store),
             seat,
@@ -138,6 +145,7 @@ impl Ctx {
             repo_ref: None,
             repo,
             machine,
+            shared,
             now,
         })
     }
@@ -147,7 +155,28 @@ impl Ctx {
         if self.seat.kind == SeatKind::Human {
             return None;
         }
-        Some(self.repo.iter().map(|b| b.id).chain([self.machine.id]).collect())
+        Some(self.reachable().map(|b| b.id).collect())
+    }
+
+    fn reachable(&self) -> impl Iterator<Item = &BoardRow> {
+        self.repo.iter().chain([&self.machine]).chain(&self.shared)
+    }
+
+    /// The boards a plain listing covers: `visible` without those of other projects, so that one
+    /// busy project does not crowd out a session's own threads.
+    pub fn own_boards(&self) -> Option<Vec<i64>> {
+        if self.seat.kind == SeatKind::Human {
+            return None;
+        }
+        Some(self.repo.iter().chain([&self.machine]).map(|b| b.id).collect())
+    }
+
+    /// A board by name, if a session may use it.
+    fn reachable_board(&self, name: &str) -> Result<BoardRow> {
+        self.reachable().find(|b| b.name == name).cloned().with_context(|| {
+            let names: Vec<&str> = self.reachable().map(|b| b.name.as_str()).collect();
+            format!("the board {name} is not open to you; you can use {}", names.join(", "))
+        })
     }
 
     pub fn home_board(&self) -> &BoardRow {
@@ -166,11 +195,6 @@ impl Ctx {
             Backend::Local(store) => {
                 let mut boards = boards.map(|b| b.to_vec());
                 if let Some(name) = board_name {
-                    if boards.is_some() {
-                        bail!(
-                            "--board is for use outside a session; a session reads its own board"
-                        );
-                    }
                     let board = store
                         .board_by_name(name)?
                         .with_context(|| format!("there is no board {name}"))?;
@@ -382,6 +406,7 @@ struct Args {
     no_prompt: bool,
     force_busy: bool,
     machine: bool,
+    with: Vec<String>,
     all: bool,
     closed: bool,
     quiet: bool,
@@ -420,6 +445,7 @@ fn parse(args: &[String]) -> Result<Args> {
         no_prompt: false,
         force_busy: false,
         machine: false,
+        with: Vec::new(),
         all: false,
         closed: false,
         quiet: false,
@@ -437,13 +463,8 @@ fn parse(args: &[String]) -> Result<Args> {
             "--port" => out.port = value()?.parse().context("--port takes a number")?,
             "--timeout" => out.timeout = value()?.parse().context("--timeout takes seconds")?,
             "--interval" => out.interval = value()?.parse().context("--interval takes seconds")?,
-            "--exclude" => {
-                out.exclude = value()?
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
+            "--exclude" => out.exclude = names(&value()?),
+            "--with" => out.with.extend(names(&value()?)),
             "--skip-claude" => out.skip_claude = true,
             "--no-prompt" => out.no_prompt = true,
             "--force-busy" => out.force_busy = true,
@@ -457,6 +478,10 @@ fn parse(args: &[String]) -> Result<Args> {
         }
     }
     Ok(out)
+}
+
+fn names(list: &str) -> Vec<String> {
+    list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 fn message(args: &Args) -> Result<String> {
@@ -540,6 +565,8 @@ pub fn run(args: &[String]) -> Result<()> {
         "close" => set_status(&mut ctx, &args, "closed"),
         "reopen" => set_status(&mut ctx, &args, "open"),
         "delete" | "rm" => delete(&mut ctx, &args),
+        "share" => share(&mut ctx, &args),
+        "unshare" => unshare(&mut ctx, &args),
         "wait" => wait_cmd(&mut ctx, &args),
         "who" => who(&ctx, &args),
         "whoami" => {
@@ -560,7 +587,12 @@ fn thread_to_json(t: &ThreadRow) -> Value {
 }
 
 fn list(ctx: &Ctx, args: &Args) -> Result<()> {
-    let boards = ctx.visible();
+    let human = ctx.seat.kind == SeatKind::Human;
+    // A session names a board it can reach; the person at the keyboard can name any.
+    let (boards, board_name) = match args.board.as_deref() {
+        Some(name) if !human => (Some(vec![ctx.reachable_board(name)?.id]), None),
+        name => (ctx.own_boards(), name),
+    };
     let filter = if args.closed {
         ThreadFilter::Closed
     } else if args.all {
@@ -569,7 +601,7 @@ fn list(ctx: &Ctx, args: &Args) -> Result<()> {
         ThreadFilter::Open
     };
     let limit = if args.all || args.closed { 10_000 } else { 20 };
-    let threads = ctx.list_threads(boards.as_deref(), args.board.as_deref(), args.tag.as_deref(), filter, limit)?;
+    let threads = ctx.list_threads(boards.as_deref(), board_name, args.tag.as_deref(), filter, limit)?;
     if args.json {
         println!("{}", Value::Array(threads.iter().map(thread_to_json).collect()));
         return Ok(());
@@ -584,6 +616,11 @@ fn list(ctx: &Ctx, args: &Args) -> Result<()> {
     }
     if threads.len() as i64 == limit {
         println!("(older threads: board list --all)");
+    }
+    if !human && args.board.is_none() {
+        for b in &ctx.shared {
+            println!("(also open to you: the {0} board, {1} open threads; board list --board {0})", b.name, b.threads);
+        }
     }
     Ok(())
 }
@@ -639,7 +676,11 @@ fn new(ctx: &mut Ctx, args: &Args) -> Result<()> {
     if subject.is_empty() {
         bail!("a thread needs a subject: board new \"subject\" -m \"text\"");
     }
-    let board = if args.machine { ctx.machine.clone() } else { ctx.home_board().clone() };
+    let board = match args.board.as_deref() {
+        _ if args.machine => ctx.machine.clone(),
+        Some(name) => target_board(ctx, name)?,
+        None => ctx.home_board().clone(),
+    };
     let body = message(args)?;
     let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body)?;
     if args.quiet {
@@ -663,6 +704,79 @@ fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
         println!("Replied to #{tid} \"{subject}\" as {}.", ctx.seat.name);
     }
     Ok(())
+}
+
+/// A board named with `--board`: any for the person at the keyboard, a reachable one for a session.
+fn target_board(ctx: &Ctx, name: &str) -> Result<BoardRow> {
+    match &ctx.backend {
+        Backend::Local(store) if ctx.seat.kind == SeatKind::Human => {
+            store.board_by_name(name)?.with_context(|| format!("there is no board {name}"))
+        }
+        _ => ctx.reachable_board(name),
+    }
+}
+
+/// The board `share` and `unshare` act on. A session may open only its own project's board, so no
+/// agent can let itself in to another's.
+fn board_to_open(ctx: &Ctx, args: &Args) -> Result<BoardRow> {
+    if matches!(ctx.backend, Backend::Remote(_)) {
+        bail!("run this on the machine that holds the board, without AGENT_BOARD_URL");
+    }
+    let board = match args.board.as_deref() {
+        Some(name) => target_board(ctx, name)?,
+        None => ctx.home_board().clone(),
+    };
+    if board.id == ctx.machine.id {
+        bail!("every project already has the machine board; run this in a repository");
+    }
+    if ctx.seat.kind != SeatKind::Human && ctx.repo.as_ref().is_none_or(|b| b.id != board.id) {
+        bail!("only a session working in {} or a person can change who has its board", board.name);
+    }
+    Ok(board)
+}
+
+fn show_open_to(store: &Store, board: &BoardRow) -> Result<()> {
+    let names = store.open_to(board.id)?;
+    if names.is_empty() {
+        println!("The {} board is private to its own project.", board.name);
+    } else if names.iter().any(|n| n == EVERYONE) {
+        println!("The {} board is open to all projects.", board.name);
+    } else {
+        println!("The {} board is open to {}.", board.name, names.join(", "));
+    }
+    Ok(())
+}
+
+fn share(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let board = board_to_open(ctx, args)?;
+    if let Some(extra) = args.positional.get(1) {
+        bail!("nothing was changed: name projects with --with, as in board share --with {extra}");
+    }
+    let Backend::Local(store) = &mut ctx.backend else { return Ok(()) };
+    for reader in &args.with {
+        if *reader == board.name {
+            bail!("{reader} is the board itself");
+        }
+        store.share(board.id, reader)?;
+    }
+    show_open_to(store, &board)
+}
+
+fn unshare(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let board = board_to_open(ctx, args)?;
+    if let Some(extra) = args.positional.get(1) {
+        bail!("nothing was changed: name projects with --with, as in board unshare --with {extra}");
+    }
+    let Backend::Local(store) = &mut ctx.backend else { return Ok(()) };
+    if args.with.is_empty() {
+        store.unshare(board.id, None)?;
+    }
+    for reader in &args.with {
+        if store.unshare(board.id, Some(reader))? == 0 {
+            println!("{reader} was not on the list.");
+        }
+    }
+    show_open_to(store, &board)
 }
 
 fn edit(ctx: &mut Ctx, args: &Args) -> Result<()> {
@@ -731,7 +845,7 @@ fn wait_cmd(ctx: &mut Ctx, args: &Args) -> Result<()> {
         std::process::exit(124);
     };
     store.claim_waiter(&session_id, pid)?;
-    let boards: Vec<i64> = repo_id.into_iter().chain([machine_id]).collect();
+    let boards = store.heard_boards(repo_id, machine_id)?;
     for board in &boards {
         store.ensure_cursor(&ctx.seat.key, *board)?;
     }

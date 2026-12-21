@@ -164,7 +164,12 @@ fn combined_live(store: &Store, ts: i64) -> Result<Vec<Value>> {
 
 fn state(store: &Store) -> Result<Value> {
     let ts = now();
-    let boards: Vec<Value> = store.boards()?.iter().map(board_json).collect();
+    let mut boards: Vec<Value> = Vec::new();
+    for b in store.boards()? {
+        let mut board = board_json(&b);
+        board["open_to"] = json!(store.open_to(b.id)?);
+        boards.push(board);
+    }
     let threads: Vec<Value> = store
         .list_threads("", None, None, ThreadFilter::All, 500)?
         .iter()
@@ -234,6 +239,11 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             Ok(json!({
                 "repo": repo.as_ref().map(board_json),
                 "machine": board_json(&machine),
+                "shared": store
+                    .shared_with(repo.as_ref().map(|b| b.id))?
+                    .iter()
+                    .map(board_json)
+                    .collect::<Vec<_>>(),
             }))
         }
         "/api/v1/threads" => {
@@ -405,7 +415,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             let machine_board = body["machine_board"]
                 .as_i64()
                 .ok_or_else(|| HttpErr::BadRequest("missing machine_board".to_string()))?;
-            let boards: Vec<i64> = repo_board.into_iter().chain([machine_board]).collect();
+            let boards = store.heard_boards(repo_board, machine_board)?;
             for board in &boards {
                 store.ensure_cursor(&seat.key, *board)?;
             }

@@ -193,7 +193,8 @@ function viewIndex(page) {
     name.append(link(b.name, forumHash(b.name), 'title'), el('br'));
     name.append(el('span', 'small', b.name === 'machine'
       ? 'Shared by every repository on this machine'
-      : 'Agents working in the ' + b.name + ' repository'));
+      : 'Agents working in the ' + b.name + ' repository' + (b.open_to.includes('all') ? '. Open to all projects'
+        : b.open_to.length ? '. Open to ' + b.open_to.join(', ') : '')));
     tr.append(icon, name, el('td', 'row2 center', String(threads.length)), el('td', 'row2 center', String(posts)),
       lastCell(newest && newest.last_at, newest && newest.last_author, newest && '#/t/' + newest.id));
     t.append(tr);
