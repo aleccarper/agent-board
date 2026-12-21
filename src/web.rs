@@ -13,6 +13,12 @@ use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const PAGE: &str = include_str!("index.html");
+const MANIFEST: &str = include_str!("assets/manifest.webmanifest");
+const SW_JS: &str = include_str!("assets/sw.js");
+const ICON_192: &[u8] = include_bytes!("assets/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("assets/icon-512.png");
+const ICON_512_MASKABLE: &[u8] = include_bytes!("assets/icon-512-maskable.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("assets/apple-touch-icon.png");
 const WORKER_THREADS: usize = 8;
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -34,6 +40,24 @@ impl From<anyhow::Error> for HttpErr {
 fn reply(status: u16, content_type: &str, body: String) -> Reply {
     let mut response = Response::from_string(body).with_status_code(status);
     if let Ok(header) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+        response.add_header(header);
+    }
+    response
+}
+
+fn reply_bytes(status: u16, content_type: &str, body: &[u8], cache_control: &str) -> Reply {
+    let mut response = Response::from_data(body.to_vec()).with_status_code(status);
+    if let Ok(header) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+        response.add_header(header);
+    }
+    if let Ok(header) = Header::from_bytes(&b"Cache-Control"[..], cache_control.as_bytes()) {
+        response.add_header(header);
+    }
+    response
+}
+
+fn with_header(mut response: Reply, name: &str, value: &str) -> Reply {
+    if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
         response.add_header(header);
     }
     response
@@ -445,8 +469,25 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
     if request.method() != &Method::Get {
         return reply(405, "text/plain", "method not allowed".to_string());
     }
-    if path == "/" {
-        return reply(200, "text/html; charset=utf-8", PAGE.to_string());
+    match path {
+        "/" | "/index.html" => return reply(200, "text/html; charset=utf-8", PAGE.to_string()),
+        "/manifest.webmanifest" | "/manifest.json" => {
+            return reply(200, "application/manifest+json; charset=utf-8", MANIFEST.to_string());
+        }
+        "/sw.js" => {
+            let res = reply(200, "application/javascript; charset=utf-8", SW_JS.to_string());
+            let res = with_header(res, "Service-Worker-Allowed", "/");
+            return with_header(res, "Cache-Control", "no-cache");
+        }
+        "/icon-192.png" => return reply_bytes(200, "image/png", ICON_192, "public, max-age=86400"),
+        "/icon-512.png" => return reply_bytes(200, "image/png", ICON_512, "public, max-age=86400"),
+        "/icon-512-maskable.png" => {
+            return reply_bytes(200, "image/png", ICON_512_MASKABLE, "public, max-age=86400");
+        }
+        "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png" => {
+            return reply_bytes(200, "image/png", APPLE_TOUCH_ICON, "public, max-age=86400");
+        }
+        _ => {}
     }
     let guard = match store.lock() {
         Ok(g) => g,
@@ -626,6 +667,25 @@ mod tests {
                 .unwrap(),
             WaitAction::Stop
         ));
+
+        // PWA manifest, service worker, and iOS icon endpoints.
+        let manifest = ureq::get(&format!("{url}/manifest.webmanifest")).call().unwrap();
+        assert_eq!(manifest.status(), 200);
+        assert!(manifest.content_type().contains("manifest+json"));
+        let manifest_json: Value = serde_json::from_str(&manifest.into_string().unwrap()).unwrap();
+        assert_eq!(manifest_json["display"], "standalone");
+        assert_eq!(manifest_json["start_url"], "/");
+
+        let sw = ureq::get(&format!("{url}/sw.js")).call().unwrap();
+        assert_eq!(sw.status(), 200);
+        assert!(sw.content_type().contains("javascript"));
+        assert_eq!(sw.header("Service-Worker-Allowed"), Some("/"));
+
+        for icon in ["/icon-192.png", "/icon-512.png", "/icon-512-maskable.png", "/apple-touch-icon.png"] {
+            let res = ureq::get(&format!("{url}{icon}")).call().unwrap();
+            assert_eq!(res.status(), 200, "{icon}");
+            assert_eq!(res.content_type(), "image/png", "{icon}");
+        }
 
         // Author can delete cleanly.
         remote.delete_thread(&pm, Some(&[a_id, m_id]), tid).unwrap();
