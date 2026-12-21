@@ -1,6 +1,6 @@
 use crate::files::{Attachment, KEEP_AFTER_CLOSE_SECS};
-use crate::identity::{Seat, mentions};
-use anyhow::{Context, Result};
+use crate::identity::{Seat, SeatKind, mentions};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -552,7 +552,7 @@ impl Store {
     }
 
     /// Adds an emoji to a post in a thread, or takes it back: the post given, or else the newest
-    /// one by somebody else. Thumbs up and thumbs down replace each other. Returns the post's id
+    /// one by somebody else. A session has to have read the post first. Thumbs up and thumbs down replace each other. Returns the post's id
     /// and author.
     pub fn react(
         &mut self,
@@ -576,6 +576,10 @@ impl Store {
                 Some(id) => format!("post {id} is not in thread #{thread_id}"),
                 None => format!("thread #{thread_id} has only your own posts"),
             })?;
+        // A person reads in the browser, which records nothing, so only a session is held to this.
+        if !remove && seat.kind != SeatKind::Human && self.last_read(&seat.key, thread_id)? < id {
+            bail!("you have not read post {id} yet: run board read {thread_id} first, then react");
+        }
         let replaced = match emoji {
             _ if remove => emoji,
             "👍" => "👎",
@@ -1072,7 +1076,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::SeatKind;
 
     fn seat(name: &str) -> Seat {
         Seat { key: format!("name:{name}"), name: name.to_string(), kind: SeatKind::Named }
@@ -1253,6 +1256,12 @@ mod tests {
         s.reply(&thread, &art, "mine", 2).unwrap();
         let first = s.posts(id).unwrap()[0].id;
 
+        assert!(s.react(id, None, &pm, "👍", false).is_err());
+        s.mark_read(&pm.key, id, first + 1).unwrap();
+        assert!(s.react(id, None, &pm, "👍", false).is_ok());
+        s.react(id, None, &pm, "👍", true).unwrap();
+        s.mark_read(&art.key, id, first).unwrap();
+        s.mark_read(&seat("ledger").key, id, first).unwrap();
         assert_eq!(s.react(id, None, &art, "👎", false).unwrap(), (first, "pm".to_string()));
         s.react(id, None, &art, "👍", false).unwrap();
         s.react(id, None, &art, "👍", false).unwrap();
