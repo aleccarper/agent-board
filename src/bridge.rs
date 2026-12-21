@@ -132,7 +132,7 @@ impl BridgeBackend {
                     &t.agent.status,
                     ts,
                 )?;
-                let boards: Vec<i64> = t.repo_id.into_iter().chain([t.machine_id]).collect();
+                let boards = s.heard_boards(t.repo_id, t.machine_id)?;
                 for b in &boards {
                     s.ensure_cursor(&t.seat.key, *b)?;
                 }

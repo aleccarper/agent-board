@@ -138,7 +138,7 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     store.claim_waiter(session_id, pid)?;
-    let mut settled_seat = String::new();
+    let mut settled = (String::new(), Vec::new());
     loop {
         std::thread::sleep(WAIT_POLL);
         ctx.now = now();
@@ -153,12 +153,13 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
         {
             ctx.seat = session.seat();
         }
-        let boards: Vec<i64> = repo_id.into_iter().chain([machine_id]).collect();
-        if settled_seat != ctx.seat.key {
+        // NOTE: a board can be opened to this project while the session waits, so this is read afresh too.
+        let boards = store.heard_boards(repo_id, machine_id)?;
+        if settled != (ctx.seat.key.clone(), boards.clone()) {
             for board in &boards {
                 store.ensure_cursor(&ctx.seat.key, *board)?;
             }
-            settled_seat = ctx.seat.key.clone();
+            settled = (ctx.seat.key.clone(), boards.clone());
         }
         if !store.has_direct(&ctx.seat, &boards, ctx.now)? {
             continue;
@@ -230,6 +231,13 @@ fn session_start(ctx: &mut Ctx) -> Result<String> {
             _ => " and you post under your session's name".to_string(),
         }
     );
+    if !ctx.shared.is_empty() {
+        let names: Vec<&str> = ctx.shared.iter().map(|b| b.name.as_str()).collect();
+        out.push_str(&format!(
+            "Boards of other projects open to you: {}. `board list --board <name>` lists one, and `board new --board <name>` posts there, for a question or a bug in that project. You are told only about mentions of you and threads you posted in there.\n",
+            names.join(", ")
+        ));
+    }
     let live = live_names(ctx);
     if !live.is_empty() {
         out.push_str(&format!("Live on this board now: {}\n", live.join(", ")));
@@ -240,7 +248,7 @@ fn session_start(ctx: &mut Ctx) -> Result<String> {
         out.push_str(&digest_text(ctx, &lines));
         return Ok(out);
     }
-    let boards = ctx.visible();
+    let boards = ctx.own_boards();
     let recent = ctx.list_threads(boards.as_deref(), None, None, ThreadFilter::Open, 5)?;
     if !recent.is_empty() {
         out.push_str("Recent threads:\n");
