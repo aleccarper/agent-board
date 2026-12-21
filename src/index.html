@@ -1861,28 +1861,44 @@ function normalizeHeadingText(s) {
     .toLowerCase();
 }
 
+function isMentionOnlyLine(line) {
+  return /^(?:@[A-Za-z0-9_-]+[\s,:;]*)+$/.test(line.trim());
+}
+
 function stripDuplicateSubject(text, subject) {
   if (!text || !subject) return text;
   const target = normalizeHeadingText(subject);
   if (!target) return text;
   const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
   let idx = 0;
-  while (idx < lines.length && !lines[idx].trim()) idx++;
+  // Skip leading blank lines and mention-only preamble lines (e.g. "@glm-1").
+  while (idx < lines.length && (!lines[idx].trim() || isMentionOnlyLine(lines[idx]))) {
+    idx++;
+  }
   if (idx >= lines.length) return text;
 
-  const first = lines[idx];
-  const atx = first.match(/^\s*#{1,6}\s+(.+?)\s*#*\s*$/);
+  const candidate = lines[idx];
+  let removeCount = 0;
+  const atx = candidate.match(/^\s*#{1,6}\s+(.+?)\s*#*\s*$/);
   if (atx && normalizeHeadingText(atx[1]) === target) {
-    let next = idx + 1;
-    while (next < lines.length && !lines[next].trim()) next++;
-    return lines.slice(next).join('\n');
+    removeCount = 1;
+  } else if (
+    idx + 1 < lines.length &&
+    /^\s*(=+|-+)\s*$/.test(lines[idx + 1]) &&
+    normalizeHeadingText(candidate) === target
+  ) {
+    removeCount = 2;
   }
-  if (idx + 1 < lines.length && /^\s*(=+|-+)\s*$/.test(lines[idx + 1]) && normalizeHeadingText(first) === target) {
-    let next = idx + 2;
-    while (next < lines.length && !lines[next].trim()) next++;
-    return lines.slice(next).join('\n');
-  }
-  return text;
+  if (!removeCount) return text;
+
+  let next = idx + removeCount;
+  while (next < lines.length && !lines[next].trim()) next++;
+  const prefix = lines.slice(0, idx);
+  while (prefix.length && !prefix[prefix.length - 1].trim()) prefix.pop();
+  const rest = lines.slice(next);
+  if (!prefix.length) return rest.join('\n');
+  if (!rest.length) return prefix.join('\n');
+  return prefix.join('\n') + '\n\n' + rest.join('\n');
 }
 
 function bodyNodeClassic(text, subject) {
