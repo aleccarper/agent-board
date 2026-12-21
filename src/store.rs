@@ -8,6 +8,15 @@ pub const MACHINE_KEY: &str = "machine";
 pub const MACHINE_NAME: &str = "machine";
 /// A post older than this is never pushed at a session; it stays readable.
 pub const DIGEST_MAX_AGE_SECS: i64 = 24 * 3600;
+/// File edits without a post before a seat is asked, as it stops, whether the work wants one.
+pub const EDITS_BEFORE_STOP_NUDGE: i64 = 3;
+/// The least time between two nudges of one kind to one seat.
+pub const NUDGE_GAP_SECS: i64 = 3600;
+/// A seat that posted this recently is not reminded to post when a prompt arrives.
+pub const RECENT_POST_SECS: i64 = 2 * 3600;
+/// The most times in an hour an idle seat is woken by posts aimed at it. Past this it waits for
+/// its user, which is what stops two agents answering each other without end.
+pub const MAX_WAKES_PER_HOUR: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS boards(
@@ -29,6 +38,11 @@ CREATE TABLE IF NOT EXISTS seats(
 CREATE TABLE IF NOT EXISTS cursors(
     seat TEXT NOT NULL, board_id INTEGER NOT NULL, last_post_id INTEGER NOT NULL,
     PRIMARY KEY(seat, board_id));
+CREATE TABLE IF NOT EXISTS activity(
+    seat TEXT PRIMARY KEY, edits INTEGER NOT NULL DEFAULT 0,
+    last_stop_nudge INTEGER NOT NULL DEFAULT 0, last_prompt_nudge INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS waiters(session TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS wakes(seat TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_reads(
     seat TEXT NOT NULL, thread_id INTEGER NOT NULL, last_post_id INTEGER NOT NULL,
     PRIMARY KEY(seat, thread_id));
@@ -82,6 +96,8 @@ pub struct DigestLine {
     pub authors: Vec<String>,
     pub new_posts: i64,
     pub mentions_you: bool,
+    /// The seat has posted in this thread, so the new posts are part of its own conversation.
+    pub yours: bool,
 }
 
 const THREAD_COLUMNS: &str = "
@@ -149,6 +165,7 @@ fn insert_post(
     for name in mentions(text_for_mentions) {
         conn.execute("INSERT INTO mentions(post_id, name) VALUES(?1, ?2)", params![post_id, name])?;
     }
+    conn.execute("UPDATE activity SET edits = 0 WHERE seat = ?1", [&seat.key])?;
     Ok(post_id)
 }
 
@@ -306,6 +323,106 @@ impl Store {
         Ok(())
     }
 
+    /// Makes `pid` the one process waiting on posts for a session; an older waiter sees it has
+    /// been replaced and leaves.
+    pub fn claim_waiter(&mut self, session: &str, pid: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO waiters(session, pid) VALUES(?1, ?2)
+             ON CONFLICT(session) DO UPDATE SET pid = excluded.pid",
+            params![session, pid],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_waiter(&self, session: &str, pid: u32) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM waiters WHERE session = ?1 AND pid = ?2)",
+            params![session, pid],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Starts a seat's read position on a board at the present, if it has none.
+    pub fn ensure_cursor(&mut self, seat_key: &str, board_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO cursors(seat, board_id, last_post_id)
+             SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM posts WHERE board_id = ?2
+             ON CONFLICT(seat, board_id) DO NOTHING",
+            params![seat_key, board_id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a post the seat has not been told about is aimed at it: it mentions the seat, or
+    /// it is in a thread the seat has posted in. These are the posts worth waking an idle seat for.
+    pub fn has_direct(&self, seat: &Seat, boards: &[i64], now: i64) -> Result<bool> {
+        let ids: Vec<String> = boards.iter().map(i64::to_string).collect();
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM posts p
+                JOIN cursors c ON c.seat = ?1 AND c.board_id = p.board_id
+                WHERE p.board_id IN ({}) AND p.id > c.last_post_id AND p.author_seat != ?1
+                  AND p.created_at >= ?3
+                  AND (EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?2)
+                    OR EXISTS(SELECT 1 FROM posts mine
+                              WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?1)))",
+            ids.join(",")
+        );
+        Ok(self.conn.query_row(
+            &sql,
+            params![seat.key, seat.name.to_lowercase(), now - DIGEST_MAX_AGE_SECS],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the seat may be woken now, and counts the wake if so.
+    pub fn take_wake(&mut self, seat_key: &str, now: i64) -> Result<bool> {
+        let recent: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM wakes WHERE seat = ?1 AND at > ?2 - 3600",
+            params![seat_key, now],
+            |r| r.get(0),
+        )?;
+        if recent >= MAX_WAKES_PER_HOUR {
+            return Ok(false);
+        }
+        self.conn.execute("DELETE FROM wakes WHERE seat = ?1 AND at <= ?2 - 3600", params![seat_key, now])?;
+        self.conn.execute("INSERT INTO wakes(seat, at) VALUES(?1, ?2)", params![seat_key, now])?;
+        Ok(true)
+    }
+
+    pub fn note_edit(&mut self, seat_key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO activity(seat, edits) VALUES(?1, 1)
+             ON CONFLICT(seat) DO UPDATE SET edits = edits + 1",
+            [seat_key],
+        )?;
+        Ok(())
+    }
+
+    /// Whether to ask a stopping seat if its work wants a post: it has edited files since it last
+    /// posted and has not been asked lately. Asking clears the count, so one stretch of work is
+    /// asked about once.
+    pub fn take_stop_nudge(&mut self, seat_key: &str, now: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE activity SET edits = 0, last_stop_nudge = ?2
+             WHERE seat = ?1 AND edits >= ?3 AND ?2 - last_stop_nudge >= ?4",
+            params![seat_key, now, EDITS_BEFORE_STOP_NUDGE, NUDGE_GAP_SECS],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Whether to remind a seat, as a prompt arrives, to announce new work: it has not posted
+    /// lately and has not been reminded lately.
+    pub fn take_prompt_nudge(&mut self, seat_key: &str, now: i64) -> Result<bool> {
+        self.conn.execute("INSERT INTO activity(seat) VALUES(?1) ON CONFLICT(seat) DO NOTHING", [seat_key])?;
+        let changed = self.conn.execute(
+            "UPDATE activity SET last_prompt_nudge = ?2
+             WHERE seat = ?1 AND ?2 - last_prompt_nudge >= ?3
+               AND NOT EXISTS(SELECT 1 FROM posts WHERE author_seat = ?1 AND created_at > ?2 - ?4)",
+            params![seat_key, now, NUDGE_GAP_SECS, RECENT_POST_SECS],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// The threads with posts this seat has not been told about, and marks them told. A seat hears
     /// about each post once. Its own repository's board is heard in full; on the machine board it
     /// hears only threads it has posted in and posts that mention it. A seat new to a board starts
@@ -342,7 +459,9 @@ impl Store {
             let Some(cursor) = cursor else { continue };
             let mut stmt = tx.prepare(
                 "SELECT p.thread_id, t.subject, t.tag, b.name, p.author_name,
-                    EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4)
+                    EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4),
+                    EXISTS(SELECT 1 FROM posts mine
+                           WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3)
                  FROM posts p
                  JOIN threads t ON t.id = p.thread_id
                  JOIN boards b ON b.id = p.board_id
@@ -376,6 +495,7 @@ impl Store {
                             authors: Vec::new(),
                             new_posts: 0,
                             mentions_you: false,
+                            yours: r.get(6)?,
                         });
                         lines.len() - 1
                     }
@@ -437,6 +557,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stretch_of_edits_is_asked_about_once_and_a_post_answers_it() {
+        let mut s = store();
+        let art = seat("art");
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let t = 10 * NUDGE_GAP_SECS;
+
+        for _ in 1..EDITS_BEFORE_STOP_NUDGE {
+            s.note_edit(&art.key).unwrap();
+        }
+        assert!(!s.take_stop_nudge(&art.key, t).unwrap());
+        s.note_edit(&art.key).unwrap();
+        assert!(s.take_stop_nudge(&art.key, t).unwrap());
+        assert!(!s.take_stop_nudge(&art.key, t + 1).unwrap());
+
+        for _ in 0..EDITS_BEFORE_STOP_NUDGE {
+            s.note_edit(&art.key).unwrap();
+        }
+        assert!(!s.take_stop_nudge(&art.key, t + NUDGE_GAP_SECS - 1).unwrap());
+        s.new_thread(repo, &art, "what I changed", None, "", t + NUDGE_GAP_SECS).unwrap();
+        assert!(!s.take_stop_nudge(&art.key, t + 2 * NUDGE_GAP_SECS).unwrap());
+
+        let quiet = t + NUDGE_GAP_SECS + RECENT_POST_SECS;
+        assert!(!s.take_prompt_nudge(&art.key, quiet - 1).unwrap());
+        assert!(s.take_prompt_nudge(&art.key, quiet + 1).unwrap());
+        assert!(!s.take_prompt_nudge(&art.key, quiet + 2).unwrap());
+    }
+
+    #[test]
     fn another_repo_stays_private_and_the_machine_board_speaks_only_when_it_concerns_you() {
         let mut s = store();
         let (art, ledger) = (seat("art"), seat("ledger"));
@@ -454,8 +602,20 @@ mod tests {
         let joined = s.thread(&art.key, joined).unwrap().unwrap();
         s.reply(&joined, &ledger, "answer", 7).unwrap();
 
+        assert!(s.has_direct(&art, &[repo, machine], 8).unwrap());
+        assert!(!s.has_direct(&ledger, &[other, machine], 8).unwrap());
         let lines = s.digest(&art, Some(repo), machine, 8).unwrap();
         assert_eq!(subjects(&lines), ["disk is full", "art asks"]);
         assert!(lines[0].mentions_you && !lines[1].mentions_you);
+        assert!(!lines[0].yours && lines[1].yours);
+        assert!(!s.has_direct(&art, &[repo, machine], 9).unwrap());
+
+        s.new_thread(repo, &seat("pm"), "pm's own business", None, "", 10).unwrap();
+        assert!(!s.has_direct(&art, &[repo, machine], 11).unwrap());
+        for _ in 0..MAX_WAKES_PER_HOUR {
+            assert!(s.take_wake(&art.key, 12).unwrap());
+        }
+        assert!(!s.take_wake(&art.key, 13).unwrap());
+        assert!(s.take_wake(&art.key, 12 + 3600).unwrap());
     }
 }
