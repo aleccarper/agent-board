@@ -20,12 +20,46 @@ pub const MAX_WAKES_PER_HOUR: i64 = 6;
 /// How long a remote session heartbeat stays visible in live-session listings.
 pub const PRESENCE_TTL_SECS: i64 = 180;
 
+pub fn max_wakes_per_hour() -> i64 {
+    std::env::var("AGENT_BOARD_MAX_WAKES")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_WAKES_PER_HOUR)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadFilter {
+    Open,
+    Closed,
+    All,
+}
+
+impl ThreadFilter {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "closed" => ThreadFilter::Closed,
+            "all" => ThreadFilter::All,
+            _ => ThreadFilter::Open,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThreadFilter::Open => "open",
+            ThreadFilter::Closed => "closed",
+            ThreadFilter::All => "all",
+        }
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS boards(
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS threads(
     id INTEGER PRIMARY KEY, board_id INTEGER NOT NULL, subject TEXT NOT NULL, tag TEXT,
-    author_seat TEXT NOT NULL, author_name TEXT NOT NULL, created_at INTEGER NOT NULL);
+    author_seat TEXT NOT NULL, author_name TEXT NOT NULL, created_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open');
 CREATE TABLE IF NOT EXISTS posts(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL, board_id INTEGER NOT NULL,
     author_seat TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL,
@@ -81,8 +115,10 @@ pub struct ThreadRow {
     pub board: String,
     pub subject: String,
     pub tag: Option<String>,
+    pub author_seat: String,
     pub author: String,
     pub created_at: i64,
+    pub status: String,
     pub posts: i64,
     pub last_at: i64,
     pub last_author: String,
@@ -116,7 +152,8 @@ pub struct DigestLine {
 }
 
 const THREAD_COLUMNS: &str = "
-SELECT t.id, t.board_id, b.name, t.subject, t.tag, t.author_name, t.created_at,
+SELECT t.id, t.board_id, b.name, t.subject, t.tag, t.author_seat, t.author_name, t.created_at,
+    t.status,
     (SELECT COUNT(*) FROM posts p WHERE p.thread_id = t.id),
     lp.created_at, lp.author_name,
     (SELECT COUNT(*) FROM posts p WHERE p.thread_id = t.id AND p.author_seat != ?1
@@ -140,12 +177,14 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
         board: r.get(2)?,
         subject: r.get(3)?,
         tag: r.get(4)?,
-        author: r.get(5)?,
-        created_at: r.get(6)?,
-        posts: r.get(7)?,
-        last_at: r.get(8)?,
-        last_author: r.get(9)?,
-        unread: r.get(10)?,
+        author_seat: r.get(5)?,
+        author: r.get(6)?,
+        created_at: r.get(7)?,
+        status: r.get(8)?,
+        posts: r.get(9)?,
+        last_at: r.get(10)?,
+        last_author: r.get(11)?,
+        unread: r.get(12)?,
     })
 }
 
@@ -197,6 +236,8 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store> {
         conn.execute_batch(SCHEMA)?;
+        // Idempotent migration for databases created before threads.status existed.
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN status TEXT NOT NULL DEFAULT 'open'", []);
         Ok(Store { conn })
     }
 
@@ -294,21 +335,97 @@ impl Store {
         &self,
         seat_key: &str,
         boards: Option<&[i64]>,
+        tag: Option<&str>,
+        filter: ThreadFilter,
         limit: i64,
     ) -> Result<Vec<ThreadRow>> {
-        let filter = match boards {
-            None => String::new(),
-            Some(ids) => {
-                let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
-                format!("WHERE t.board_id IN ({})", ids.join(","))
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(ids) = boards {
+            if ids.is_empty() {
+                return Ok(Vec::new());
             }
+            let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+            clauses.push(format!("t.board_id IN ({})", ids.join(",")));
+        }
+        match filter {
+            ThreadFilter::Open => clauses.push("t.status = 'open'".to_string()),
+            ThreadFilter::Closed => clauses.push("t.status = 'closed'".to_string()),
+            ThreadFilter::All => {}
+        }
+        if tag.is_some() {
+            clauses.push("LOWER(t.tag) = LOWER(?3)".to_string());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
         };
-        let sql = format!("{THREAD_COLUMNS} {filter} ORDER BY lp.id DESC LIMIT ?2");
+        let sql = format!("{THREAD_COLUMNS} {where_sql} ORDER BY lp.id DESC LIMIT ?2");
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![seat_key, limit], thread_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = if let Some(tag) = tag {
+            stmt.query_map(params![seat_key, limit, tag], thread_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            stmt.query_map(params![seat_key, limit], thread_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         Ok(rows)
+    }
+
+    pub fn latest_thread_by_tag(
+        &self,
+        seat_key: &str,
+        boards: Option<&[i64]>,
+        tag: &str,
+    ) -> Result<Option<ThreadRow>> {
+        Ok(self.list_threads(seat_key, boards, Some(tag), ThreadFilter::All, 1)?.into_iter().next())
+    }
+
+    pub fn set_thread_status(&mut self, id: i64, status: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE threads SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn edit_opening_post(&mut self, thread_id: i64, body: &str) -> Result<Option<i64>> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT p.id, t.subject FROM posts p
+                 JOIN threads t ON t.id = p.thread_id
+                 WHERE p.thread_id = ?1 ORDER BY p.id ASC LIMIT 1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((post_id, subject)) = row else {
+            return Ok(None);
+        };
+        tx.execute("UPDATE posts SET body = ?2 WHERE id = ?1", params![post_id, body])?;
+        tx.execute("DELETE FROM mentions WHERE post_id = ?1", [post_id])?;
+        for name in mentions(&format!("{subject}\n{body}")) {
+            tx.execute(
+                "INSERT INTO mentions(post_id, name) VALUES(?1, ?2)",
+                params![post_id, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(post_id))
+    }
+
+    pub fn delete_thread(&mut self, thread_id: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM mentions WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)",
+            [thread_id],
+        )?;
+        tx.execute("DELETE FROM posts WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM thread_reads WHERE thread_id = ?1", [thread_id])?;
+        let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     pub fn posts(&self, thread_id: i64) -> Result<Vec<PostRow>> {
@@ -469,7 +586,7 @@ impl Store {
             params![seat_key, now],
             |r| r.get(0),
         )?;
-        if recent >= MAX_WAKES_PER_HOUR {
+        if recent >= max_wakes_per_hour() {
             return Ok(false);
         }
         self.conn.execute("DELETE FROM wakes WHERE seat = ?1 AND at <= ?2 - 3600", params![seat_key, now])?;
@@ -725,5 +842,33 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].name, "art");
         assert_eq!(live[0].status, "busy");
+    }
+
+    #[test]
+    fn thread_lifecycle_tag_lookup_edit_and_delete() {
+        let mut s = store();
+        let art = seat("art");
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let t1 = s.new_thread(repo, &art, "ranks", Some("bog-202"), "initial", 10).unwrap();
+        let t2 = s.new_thread(repo, &art, "fog", Some("bog-193"), "done", 20).unwrap();
+
+        assert_eq!(s.list_threads(&art.key, None, None, ThreadFilter::Open, 10).unwrap().len(), 2);
+        assert_eq!(s.latest_thread_by_tag(&art.key, None, "BOG-202").unwrap().unwrap().id, t1);
+
+        assert!(s.set_thread_status(t1, "closed").unwrap());
+        let open = s.list_threads(&art.key, None, None, ThreadFilter::Open, 10).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, t2);
+        let closed = s.list_threads(&art.key, None, None, ThreadFilter::Closed, 10).unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, t1);
+        assert_eq!(s.list_threads(&art.key, None, None, ThreadFilter::All, 10).unwrap().len(), 2);
+
+        s.edit_opening_post(t1, "updated for @lead").unwrap();
+        assert_eq!(s.posts(t1).unwrap()[0].body, "updated for @lead");
+
+        assert!(s.delete_thread(t1).unwrap());
+        assert!(s.thread(&art.key, t1).unwrap().is_none());
+        assert!(s.posts(t1).unwrap().is_empty());
     }
 }

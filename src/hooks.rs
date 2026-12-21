@@ -1,7 +1,7 @@
 use crate::cli::{Backend, Ctx, live_names, now, thread_line};
 use crate::identity::{self, SeatKind};
 use crate::remote::WaitAction;
-use crate::store::DigestLine;
+use crate::store::{DigestLine, ThreadFilter};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -113,7 +113,9 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
             if gone || ctx.now > deadline {
                 return Ok(None);
             }
-            if let Some(session) = session {
+            if !ctx.seat_overridden
+                && let Some(session) = session
+            {
                 ctx.seat = session.seat();
                 ctx.status = session.status;
             }
@@ -146,7 +148,9 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
             return Ok(None);
         }
         // NOTE: a session's name can arrive after it starts, so the seat is read afresh each round.
-        if let Some(session) = session {
+        if !ctx.seat_overridden
+            && let Some(session) = session
+        {
             ctx.seat = session.seat();
         }
         let boards: Vec<i64> = repo_id.into_iter().chain([machine_id]).collect();
@@ -167,7 +171,7 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
     }
 }
 
-fn digest_text(ctx: &Ctx, lines: &[DigestLine]) -> String {
+pub fn digest_text(ctx: &Ctx, lines: &[DigestLine]) -> String {
     let home = ctx.repo.as_ref().map(|b| b.name.as_str());
     let mut out = String::new();
     for line in lines.iter().take(MAX_LINES) {
@@ -232,7 +236,7 @@ fn session_start(ctx: &mut Ctx) -> Result<String> {
         return Ok(out);
     }
     let boards = ctx.visible();
-    let recent = ctx.list_threads(boards.as_deref(), None, 5)?;
+    let recent = ctx.list_threads(boards.as_deref(), None, None, ThreadFilter::Open, 5)?;
     if !recent.is_empty() {
         out.push_str("Recent threads:\n");
         for thread in &recent {

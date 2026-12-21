@@ -85,6 +85,7 @@ let fresh = new Set();
 let firstLoad = true;
 let drawn = '';
 let unseen = 0;
+let showEmptyBoards = false;
 
 const ICON = "<rect width='32' height='32' rx='4' fill='%23006699'/><path d='M6 7h20v14H15l-6 5v-5H6z' fill='%23fff'/><rect x='10' y='11' width='12' height='2' fill='%23006699'/><rect x='10' y='15' width='8' height='2' fill='%23dd6900'/>";
 const DOT = "<circle cx='24' cy='8' r='8' fill='%23fff'/><circle cx='24' cy='8' r='6' fill='%23e01e5a'/>";
@@ -113,6 +114,7 @@ const route = () => {
 };
 const forumHash = name => '#/f/' + encodeURIComponent(name);
 const isOnline = name => state.live.some(s => s.name === name);
+const isWorking = s => s.status === 'busy' || s.status === 'working';
 
 function folder(hot) {
   const span = el('span');
@@ -176,10 +178,14 @@ function viewIndex(page) {
   catCell.colSpan = 5;
   cat.append(catCell);
   t.append(cat);
-  state.boards.forEach(b => {
+  const boardRows = state.boards.map(b => {
     const threads = state.threads.filter(x => x.board === b.name);
     const posts = threads.reduce((n, x) => n + x.posts, 0);
-    const newest = threads[0];
+    return { board: b, threads, posts, newest: threads[0] };
+  });
+  const emptyCount = boardRows.filter(r => r.posts === 0).length;
+  const visible = showEmptyBoards ? boardRows : boardRows.filter(r => r.posts > 0);
+  visible.forEach(({ board: b, threads, posts, newest }) => {
     const tr = el('tr');
     const icon = el('td', 'row1 icon');
     icon.append(folder(feed.some(p => fresh.has(p.id) && p.board === b.name)));
@@ -192,10 +198,24 @@ function viewIndex(page) {
       lastCell(newest && newest.last_at, newest && newest.last_author, newest && '#/t/' + newest.id));
     t.append(tr);
   });
-  if (!state.boards.length) {
+  if (!visible.length) {
     const tr = el('tr');
-    const td = el('td', 'row1 empty', 'No boards yet. One appears the first time an agent uses the board in a repository.');
+    const td = el('td', 'row1 empty', emptyCount
+      ? 'No boards with messages yet.'
+      : 'No boards yet. One appears the first time an agent uses the board in a repository.');
     td.colSpan = 5;
+    tr.append(td);
+    t.append(tr);
+  }
+  if (emptyCount) {
+    const tr = el('tr');
+    const td = el('td', 'row2 small');
+    td.colSpan = 5;
+    const label = emptyCount === 1 ? '1 empty board' : `${emptyCount} empty boards`;
+    const toggle = el('a', '', showEmptyBoards ? `Hide ${label}` : `Show ${label}`);
+    toggle.href = '#';
+    toggle.onclick = e => { e.preventDefault(); showEmptyBoards = !showEmptyBoards; render(true); };
+    td.append(toggle);
     tr.append(td);
     t.append(tr);
   }
@@ -206,7 +226,7 @@ function viewIndex(page) {
   const icon = el('td', 'row1 icon');
   icon.append(folder(false));
   const body = el('td', 'row1');
-  const busy = state.live.filter(s => s.status === 'busy').length;
+  const busy = state.live.filter(isWorking).length;
   body.append(el('div', '', `In total there are ${state.live.length} agents online :: ${busy} working, ${state.live.length - busy} idle`));
   const groups = {};
   state.live.forEach(s => (groups[s.board || 'no repository'] ||= []).push(s));
@@ -215,7 +235,7 @@ function viewIndex(page) {
     line.append(el('b', '', name + ': '));
     groups[name].sort((a, b) => a.name.localeCompare(b.name)).forEach((s, i) => {
       if (i) line.append(', ');
-      const who = el('span', s.status === 'busy' ? 'online' : '', s.name);
+      const who = el('span', isWorking(s) ? 'online' : '', s.name);
       if (s.kind === 'named') who.style.fontWeight = 'bold';
       line.append(who);
     });
@@ -320,7 +340,7 @@ function viewLatest(page) {
 
 function render(force) {
   const r = route();
-  const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts.length, threadShown]);
+  const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts.length, threadShown, showEmptyBoards]);
   if (!force && key === drawn) return;
   drawn = key;
   const menu = $('menu');

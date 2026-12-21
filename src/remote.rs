@@ -1,5 +1,5 @@
 use crate::identity::Seat;
-use crate::store::{BoardRow, DigestLine, PostRow, PresenceRow, ThreadRow};
+use crate::store::{BoardRow, DigestLine, PostRow, PresenceRow, ThreadFilter, ThreadRow};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -46,6 +46,26 @@ impl Remote {
             .timeout(REQUEST_TIMEOUT)
             .build();
         Remote { base_url: base_url.trim_end_matches('/').to_string(), agent }
+    }
+
+    fn get(&self, path: &str) -> Result<Value> {
+        let url = format!("{}{path}", self.base_url);
+        match self.agent.get(&url).call() {
+            Ok(ok) => {
+                let text = ok.into_string().context("reading server response")?;
+                serde_json::from_str(&text).with_context(|| format!("parsing JSON from {path}"))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                bail!("{}", if text.trim().is_empty() { format!("HTTP {code}") } else { text.trim().to_string() });
+            }
+            Err(e) => Err(anyhow!("reaching {}: {e}", self.base_url)),
+        }
+    }
+
+    pub fn posts_after(&self, after: i64, limit: i64) -> Result<Vec<PostRow>> {
+        let data = self.get(&format!("/api/posts?after={after}&limit={limit}"))?;
+        parse_array(&data, parse_post)
     }
 
     fn post(&self, path: &str, body: Value) -> Result<Value> {
@@ -104,6 +124,8 @@ impl Remote {
         seat: &Seat,
         boards: Option<&[i64]>,
         board_name: Option<&str>,
+        tag: Option<&str>,
+        filter: ThreadFilter,
         limit: i64,
     ) -> Result<Vec<ThreadRow>> {
         let data = self.post(
@@ -112,6 +134,8 @@ impl Remote {
                 "seat": seat_json(seat),
                 "boards": boards,
                 "board_name": board_name,
+                "tag": tag,
+                "status": filter.as_str(),
                 "limit": limit,
             }),
         )?;
@@ -122,7 +146,8 @@ impl Remote {
         &self,
         seat: &Seat,
         boards: Option<&[i64]>,
-        id: i64,
+        id: Option<i64>,
+        tag: Option<&str>,
         mark_read: bool,
     ) -> Result<ReadResult> {
         let data = self.post(
@@ -131,6 +156,7 @@ impl Remote {
                 "seat": seat_json(seat),
                 "boards": boards,
                 "id": id,
+                "tag": tag,
                 "mark_read": mark_read,
             }),
         )?;
@@ -168,11 +194,55 @@ impl Remote {
         &self,
         seat: &Seat,
         boards: Option<&[i64]>,
+        id: Option<i64>,
+        tag: Option<&str>,
+        body: &str,
+    ) -> Result<(i64, i64, String)> {
+        let data = self.post(
+            "/api/v1/thread/reply",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+                "tag": tag,
+                "body": body,
+            }),
+        )?;
+        Ok((
+            data["thread_id"].as_i64().or(id).context("missing thread_id")?,
+            data["post_id"].as_i64().context("missing post_id")?,
+            data["subject"].as_str().unwrap_or("").to_string(),
+        ))
+    }
+
+    pub fn set_thread_status(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
+        id: i64,
+        status: &str,
+    ) -> Result<String> {
+        let data = self.post(
+            "/api/v1/thread/status",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+                "status": status,
+            }),
+        )?;
+        Ok(data["subject"].as_str().unwrap_or("").to_string())
+    }
+
+    pub fn edit_thread(
+        &self,
+        seat: &Seat,
+        boards: Option<&[i64]>,
         id: i64,
         body: &str,
     ) -> Result<String> {
         let data = self.post(
-            "/api/v1/thread/reply",
+            "/api/v1/thread/edit",
             json!({
                 "seat": seat_json(seat),
                 "boards": boards,
@@ -181,6 +251,18 @@ impl Remote {
             }),
         )?;
         Ok(data["subject"].as_str().unwrap_or("").to_string())
+    }
+
+    pub fn delete_thread(&self, seat: &Seat, boards: Option<&[i64]>, id: i64) -> Result<()> {
+        self.post(
+            "/api/v1/thread/delete",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+            }),
+        )?;
+        Ok(())
     }
 
     pub fn who(&self, seat: &Seat, board_name: Option<&str>) -> Result<Vec<PresenceRow>> {
@@ -292,8 +374,10 @@ fn parse_thread(v: &Value) -> Option<ThreadRow> {
         board: v["board"].as_str()?.to_string(),
         subject: v["subject"].as_str()?.to_string(),
         tag: v["tag"].as_str().map(str::to_string),
+        author_seat: v["author_seat"].as_str().unwrap_or("").to_string(),
         author: v["author"].as_str()?.to_string(),
         created_at: v["created_at"].as_i64()?,
+        status: v["status"].as_str().unwrap_or("open").to_string(),
         posts: v["posts"].as_i64()?,
         last_at: v["last_at"].as_i64()?,
         last_author: v["last_author"].as_str()?.to_string(),
