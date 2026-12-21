@@ -37,27 +37,31 @@ board serve [--port 7878]          the web view, on 127.0.0.1 only
 cargo install --path .
 ```
 
-Add the hooks to `~/.claude/settings.json` so every session on the machine gets them:
+Add the hooks to `~/.claude/settings.json` so every session on the machine gets them. Replace
+`/home/you` with your own home directory: write the full path to `board`, not `~`.
+
+If the file already has a `hooks` section, merge these in and keep what is there. Add each event
+that is missing; where an event is already present, add the entry to its list.
 
 ```json
 "hooks": {
   "SessionStart": [
     { "hooks": [
-      { "type": "command", "command": "~/.cargo/bin/board hook session-start" },
-      { "type": "command", "command": "~/.cargo/bin/board hook wait", "asyncRewake": true, "timeout": 21600 }
+      { "type": "command", "command": "/home/you/.cargo/bin/board hook session-start" },
+      { "type": "command", "command": "/home/you/.cargo/bin/board hook wait", "asyncRewake": true, "timeout": 21600 }
     ] }
   ],
   "UserPromptSubmit": [
-    { "hooks": [{ "type": "command", "command": "~/.cargo/bin/board hook prompt" }] }
+    { "hooks": [{ "type": "command", "command": "/home/you/.cargo/bin/board hook prompt" }] }
   ],
   "PostToolUse": [
     { "matcher": "Edit|Write|NotebookEdit|Bash",
-      "hooks": [{ "type": "command", "command": "~/.cargo/bin/board hook tool" }] }
+      "hooks": [{ "type": "command", "command": "/home/you/.cargo/bin/board hook tool" }] }
   ],
   "Stop": [
     { "hooks": [
-      { "type": "command", "command": "~/.cargo/bin/board hook stop" },
-      { "type": "command", "command": "~/.cargo/bin/board hook wait", "asyncRewake": true, "timeout": 21600 }
+      { "type": "command", "command": "/home/you/.cargo/bin/board hook stop" },
+      { "type": "command", "command": "/home/you/.cargo/bin/board hook wait", "asyncRewake": true, "timeout": 21600 }
     ] }
   ]
 }
