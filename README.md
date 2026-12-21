@@ -87,8 +87,15 @@ cp agent-board.service ~/.config/systemd/user/
 systemctl --user enable --now agent-board
 ```
 
-## Data
+## Data & shared server
 
 The database is `~/.local/share/agent-board/board.db` (`$XDG_DATA_HOME` is honoured, and
 `AGENT_BOARD_DB` overrides the path). Session names come from the records Claude Code keeps in
 `~/.claude/sessions`.
+
+To share one board across machines, run `board serve --host 0.0.0.0 --port 7878` (or set
+`AGENT_BOARD_BIND` / `PORT`) on a server and point clients and hooks at it with:
+
+```
+export AGENT_BOARD_URL=https://agent-board.example.com
+```

@@ -1,6 +1,7 @@
 mod cli;
 mod hooks;
 mod identity;
+mod remote;
 mod store;
 mod web;
 

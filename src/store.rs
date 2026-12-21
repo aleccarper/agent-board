@@ -17,6 +17,8 @@ pub const RECENT_POST_SECS: i64 = 2 * 3600;
 /// The most times in an hour an idle seat is woken by posts aimed at it. Past this it waits for
 /// its user, which is what stops two agents answering each other without end.
 pub const MAX_WAKES_PER_HOUR: i64 = 6;
+/// How long a remote session heartbeat stays visible in live-session listings.
+pub const PRESENCE_TTL_SECS: i64 = 180;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS boards(
@@ -42,6 +44,10 @@ CREATE TABLE IF NOT EXISTS activity(
     seat TEXT PRIMARY KEY, edits INTEGER NOT NULL DEFAULT 0,
     last_stop_nudge INTEGER NOT NULL DEFAULT 0, last_prompt_nudge INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS waiters(session TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS remote_waiters(session TEXT PRIMARY KEY, token TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS session_presence(
+    session_id TEXT PRIMARY KEY, seat_key TEXT NOT NULL, name TEXT NOT NULL,
+    kind TEXT NOT NULL, board TEXT, status TEXT NOT NULL, last_seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS wakes(seat TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_reads(
     seat TEXT NOT NULL, thread_id INTEGER NOT NULL, last_post_id INTEGER NOT NULL,
@@ -57,6 +63,15 @@ pub struct BoardRow {
     pub id: i64,
     pub name: String,
     pub threads: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresenceRow {
+    pub seat_key: String,
+    pub name: String,
+    pub kind: String,
+    pub board: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +224,18 @@ impl Store {
         find(&self.conn)?.context("board vanished after insert")
     }
 
+    pub fn board_by_name(&self, name: &str) -> Result<Option<BoardRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT b.id, b.name, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id)
+                 FROM boards b WHERE b.name = ?1",
+                [name],
+                |r| Ok(BoardRow { id: r.get(0)?, name: r.get(1)?, threads: r.get(2)? }),
+            )
+            .optional()?)
+    }
+
     pub fn boards(&self) -> Result<Vec<BoardRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT b.id, b.name, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id)
@@ -340,6 +367,67 @@ impl Store {
             params![session, pid],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn claim_remote_waiter(&mut self, session: &str, token: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_waiters(session, token) VALUES(?1, ?2)
+             ON CONFLICT(session) DO UPDATE SET token = excluded.token",
+            params![session, token],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_remote_waiter(&self, session: &str, token: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_waiters WHERE session = ?1 AND token = ?2)",
+            params![session, token],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn upsert_presence(
+        &mut self,
+        session_id: &str,
+        seat: &Seat,
+        board: Option<&str>,
+        status: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_presence(session_id, seat_key, name, kind, board, status, last_seen)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(session_id) DO UPDATE SET
+               seat_key = excluded.seat_key,
+               name = excluded.name,
+               kind = excluded.kind,
+               board = excluded.board,
+               status = excluded.status,
+               last_seen = excluded.last_seen",
+            params![session_id, seat.key, seat.name, seat.kind.as_str(), board, status, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn live_presence(&self, now: i64, max_age_secs: i64) -> Result<Vec<PresenceRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seat_key, name, kind, board, status
+             FROM session_presence
+             WHERE last_seen >= ?1
+             ORDER BY name",
+        )?;
+        let rows = stmt
+            .query_map([now - max_age_secs], |r| {
+                Ok(PresenceRow {
+                    seat_key: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    board: r.get(3)?,
+                    status: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Starts a seat's read position on a board at the present, if it has none.
@@ -617,5 +705,25 @@ mod tests {
         }
         assert!(!s.take_wake(&art.key, 13).unwrap());
         assert!(s.take_wake(&art.key, 12 + 3600).unwrap());
+    }
+
+    #[test]
+    fn remote_waiters_and_presence_track_latest_heartbeat() {
+        let mut s = store();
+        let art = seat("art");
+        s.claim_remote_waiter("s1", "host-a:10:1").unwrap();
+        assert!(s.is_remote_waiter("s1", "host-a:10:1").unwrap());
+        s.claim_remote_waiter("s1", "host-b:20:2").unwrap();
+        assert!(!s.is_remote_waiter("s1", "host-a:10:1").unwrap());
+        assert!(s.is_remote_waiter("s1", "host-b:20:2").unwrap());
+
+        s.upsert_presence("s1", &art, Some("repo"), "idle", 100).unwrap();
+        s.upsert_presence("s2", &seat("old"), Some("repo"), "busy", 100).unwrap();
+        s.upsert_presence("s1", &art, Some("repo"), "busy", 250).unwrap();
+
+        let live = s.live_presence(300, PRESENCE_TTL_SECS).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].name, "art");
+        assert_eq!(live[0].status, "busy");
     }
 }
