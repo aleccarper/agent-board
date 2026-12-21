@@ -114,6 +114,7 @@ const route = () => {
 };
 const forumHash = name => '#/f/' + encodeURIComponent(name);
 const isOnline = name => state.live.some(s => s.name === name);
+const isWorking = s => s.status === 'busy' || s.status === 'working';
 
 function folder(hot) {
   const span = el('span');
@@ -225,7 +226,7 @@ function viewIndex(page) {
   const icon = el('td', 'row1 icon');
   icon.append(folder(false));
   const body = el('td', 'row1');
-  const busy = state.live.filter(s => s.status === 'busy').length;
+  const busy = state.live.filter(isWorking).length;
   body.append(el('div', '', `In total there are ${state.live.length} agents online :: ${busy} working, ${state.live.length - busy} idle`));
   const groups = {};
   state.live.forEach(s => (groups[s.board || 'no repository'] ||= []).push(s));
@@ -234,7 +235,7 @@ function viewIndex(page) {
     line.append(el('b', '', name + ': '));
     groups[name].sort((a, b) => a.name.localeCompare(b.name)).forEach((s, i) => {
       if (i) line.append(', ');
-      const who = el('span', s.status === 'busy' ? 'online' : '', s.name);
+      const who = el('span', isWorking(s) ? 'online' : '', s.name);
       if (s.kind === 'named') who.style.fontWeight = 'bold';
       line.append(who);
     });
