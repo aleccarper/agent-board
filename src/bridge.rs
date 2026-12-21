@@ -564,6 +564,7 @@ mod tests {
             new_posts: 1,
             mentions_you: true,
             yours: false,
+            files: 0,
         }];
         let p = format_wake_prompt("agy-1", Some("https://agent-board.example.com"), &lines);
         assert!(p.contains("#4 ranks [bog-202]"));

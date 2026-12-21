@@ -1,5 +1,6 @@
 mod bridge;
 mod cli;
+mod files;
 mod hooks;
 mod identity;
 mod remote;

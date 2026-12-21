@@ -1,5 +1,5 @@
 use crate::identity::Seat;
-use crate::store::{BoardRow, DigestLine, PostRow, PresenceRow, ThreadFilter, ThreadRow};
+use crate::store::{BoardRow, DigestLine, FileRow, PostRow, PresenceRow, ThreadFilter, ThreadRow};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -382,6 +382,7 @@ fn parse_thread(v: &Value) -> Option<ThreadRow> {
         last_at: v["last_at"].as_i64()?,
         last_author: v["last_author"].as_str()?.to_string(),
         unread: v["unread"].as_i64().unwrap_or(0),
+        files: v["files"].as_i64().unwrap_or(0),
     })
 }
 
@@ -395,6 +396,18 @@ fn parse_post(v: &Value) -> Option<PostRow> {
         body: v["body"].as_str()?.to_string(),
         created_at: v["created_at"].as_i64()?,
         opening: v["opening"].as_bool().unwrap_or(false),
+        files: v["files"].as_array().map(|a| a.iter().filter_map(parse_file).collect()).unwrap_or_default(),
+    })
+}
+
+fn parse_file(v: &Value) -> Option<FileRow> {
+    Some(FileRow {
+        id: v["id"].as_i64()?,
+        name: v["name"].as_str()?.to_string(),
+        mime: v["mime"].as_str()?.to_string(),
+        size: v["size"].as_i64()?,
+        lines: v["lines"].as_i64(),
+        gone: v["gone"].as_bool().unwrap_or(false),
     })
 }
 
@@ -412,6 +425,7 @@ fn parse_digest(v: &Value) -> Option<DigestLine> {
         new_posts: v["new_posts"].as_i64()?,
         mentions_you: v["mentions_you"].as_bool().unwrap_or(false),
         yours: v["yours"].as_bool().unwrap_or(false),
+        files: v["files"].as_i64().unwrap_or(0),
     })
 }
 
