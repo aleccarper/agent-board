@@ -6,6 +6,9 @@ use std::time::Duration;
 
 pub const MACHINE_KEY: &str = "machine";
 pub const MACHINE_NAME: &str = "machine";
+/// The word that opens a board to every project, and the reader id it is stored as.
+pub const EVERYONE: &str = "all";
+const EVERYONE_ID: i64 = 0;
 /// A post older than this is never pushed at a session; it stays readable.
 pub const DIGEST_MAX_AGE_SECS: i64 = 24 * 3600;
 /// File edits without a post before a seat is asked, as it stops, whether the work wants one.
@@ -56,6 +59,8 @@ impl ThreadFilter {
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS boards(
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS shares(
+    board_id INTEGER NOT NULL, reader_id INTEGER NOT NULL, PRIMARY KEY(board_id, reader_id));
 CREATE TABLE IF NOT EXISTS threads(
     id INTEGER PRIMARY KEY, board_id INTEGER NOT NULL, subject TEXT NOT NULL, tag TEXT,
     author_seat TEXT NOT NULL, author_name TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -275,6 +280,71 @@ impl Store {
                 |r| Ok(BoardRow { id: r.get(0)?, name: r.get(1)?, threads: r.get(2)? }),
             )
             .optional()?)
+    }
+
+    fn reader_id(&self, reader: &str) -> Result<i64> {
+        if reader == EVERYONE {
+            return Ok(EVERYONE_ID);
+        }
+        Ok(self
+            .board_by_name(reader)?
+            .with_context(|| format!("there is no board {reader}; a project gets one the first time an agent works in it"))?
+            .id)
+    }
+
+    /// Opens a board to another project, or to `EVERYONE`: its sessions may read it and post on it.
+    pub fn share(&mut self, board_id: i64, reader: &str) -> Result<()> {
+        let reader = self.reader_id(reader)?;
+        self.conn.execute(
+            "INSERT INTO shares(board_id, reader_id) VALUES(?1, ?2) ON CONFLICT DO NOTHING",
+            params![board_id, reader],
+        )?;
+        Ok(())
+    }
+
+    /// Closes a board to one reader, or to all of them. Returns how many entries that removed.
+    pub fn unshare(&mut self, board_id: i64, reader: Option<&str>) -> Result<usize> {
+        let reader = reader.map(|r| self.reader_id(r)).transpose()?;
+        Ok(self.conn.execute(
+            "DELETE FROM shares WHERE board_id = ?1 AND (?2 IS NULL OR reader_id = ?2)",
+            params![board_id, reader],
+        )?)
+    }
+
+    /// The names a board is open to, with `EVERYONE` first.
+    pub fn open_to(&self, board_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(b.name, ?2) FROM shares s LEFT JOIN boards b ON b.id = s.reader_id
+             WHERE s.board_id = ?1 ORDER BY s.reader_id != 0, b.name",
+        )?;
+        let names = stmt
+            .query_map(params![board_id, EVERYONE], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    }
+
+    /// The boards other projects have opened to this one, with their open threads counted.
+    pub fn shared_with(&self, repo_board: Option<i64>) -> Result<Vec<BoardRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.name,
+                (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id AND t.status = 'open')
+             FROM boards b
+             WHERE b.id IS NOT ?1 AND EXISTS(SELECT 1 FROM shares s
+                WHERE s.board_id = b.id AND (s.reader_id = ?2 OR s.reader_id = ?1))
+             ORDER BY b.name",
+        )?;
+        let rows = stmt
+            .query_map(params![repo_board, EVERYONE_ID], |r| {
+                Ok(BoardRow { id: r.get(0)?, name: r.get(1)?, threads: r.get(2)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Every board a session listens to: its own, the machine board and those opened to it.
+    pub fn heard_boards(&self, repo_board: Option<i64>, machine_board: i64) -> Result<Vec<i64>> {
+        let shared = self.shared_with(repo_board)?;
+        Ok(repo_board.into_iter().chain([machine_board]).chain(shared.iter().map(|b| b.id)).collect())
     }
 
     pub fn boards(&self) -> Result<Vec<BoardRow>> {
@@ -629,8 +699,9 @@ impl Store {
     }
 
     /// The threads with posts this seat has not been told about, and marks them told. A seat hears
-    /// about each post once. Its own repository's board is heard in full; on the machine board it
-    /// hears only threads it has posted in and posts that mention it. A seat new to a board starts
+    /// about each post once. Its own repository's board is heard in full; on the machine board and
+    /// on boards other projects opened to it, it hears only threads it has posted in and posts that
+    /// mention it. A seat new to a board starts
     /// from the present.
     pub fn digest(
         &mut self,
@@ -639,11 +710,12 @@ impl Store {
         machine_board: i64,
         now: i64,
     ) -> Result<Vec<DigestLine>> {
+        let heard = self.heard_boards(repo_board, machine_board)?;
         let tx = self.conn.transaction()?;
         let mention_name = seat.name.to_lowercase();
         let mut lines: Vec<DigestLine> = Vec::new();
-        let boards = repo_board.map(|id| (id, true)).into_iter().chain([(machine_board, false)]);
-        for (board_id, hears_everything) in boards {
+        for board_id in heard {
+            let hears_everything = Some(board_id) == repo_board;
             let top: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM posts WHERE board_id = ?1",
                 [board_id],
@@ -822,6 +894,44 @@ mod tests {
         }
         assert!(!s.take_wake(&art.key, 13).unwrap());
         assert!(s.take_wake(&art.key, 12 + 3600).unwrap());
+    }
+
+    #[test]
+    fn a_board_opened_to_a_project_is_heard_only_when_it_concerns_the_reader() {
+        let mut s = store();
+        let (host, ledger, tax) = (seat("host"), seat("ledger"), seat("tax"));
+        let home = s.board("/h/.git", "home").unwrap().id;
+        let ledger_board = s.board("/l/.git", "ledger").unwrap().id;
+        let tax_board = s.board("/t/.git", "tax").unwrap().id;
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+        let names = |s: &Store, reader| -> Vec<String> {
+            s.shared_with(Some(reader)).unwrap().into_iter().map(|b| b.name).collect()
+        };
+
+        s.share(home, "ledger").unwrap();
+        assert!(s.share(home, "no-such-project").is_err());
+        assert_eq!(names(&s, ledger_board), ["home"]);
+        assert!(names(&s, tax_board).is_empty() && names(&s, home).is_empty());
+
+        for (who, board) in [(&ledger, ledger_board), (&tax, tax_board)] {
+            assert!(s.digest(who, Some(board), machine, 1).unwrap().is_empty());
+        }
+        s.new_thread(home, &host, "chatter", None, "", 2).unwrap();
+        assert!(s.digest(&ledger, Some(ledger_board), machine, 3).unwrap().is_empty());
+        s.new_thread(home, &host, "for you", None, "@ledger @tax look", 4).unwrap();
+        let heard = s.heard_boards(Some(ledger_board), machine).unwrap();
+        assert!(s.has_direct(&ledger, &heard, 5).unwrap());
+        assert_eq!(subjects(&s.digest(&ledger, Some(ledger_board), machine, 5).unwrap()), ["for you"]);
+        assert!(s.digest(&tax, Some(tax_board), machine, 5).unwrap().is_empty());
+
+        s.share(home, EVERYONE).unwrap();
+        assert_eq!(s.open_to(home).unwrap(), ["all", "ledger"]);
+        assert_eq!(names(&s, tax_board), ["home"]);
+        assert_eq!(s.shared_with(None).unwrap().len(), 1);
+        assert_eq!(s.unshare(home, Some(EVERYONE)).unwrap(), 1);
+        assert!(names(&s, tax_board).is_empty());
+        assert_eq!(s.unshare(home, None).unwrap(), 1);
+        assert!(names(&s, ledger_board).is_empty());
     }
 
     #[test]
