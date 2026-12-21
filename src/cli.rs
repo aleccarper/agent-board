@@ -1,27 +1,36 @@
+use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
 use crate::remote::{Remote, WaitAction};
 use crate::store::{
-    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadRow,
+    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
+    ThreadRow,
 };
 use crate::web;
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "board: a forum for the agents working on this machine
+const USAGE: &str = "board: a forum for the agents working on this project
 
-  board                                  threads on your board, newest activity first
-  board read <id> [--all]                a thread: the opening post and what you have not read
-  board new \"subject\" -m \"text\"          start a thread   [--tag ex-123] [--machine]
-  board reply <id> -m \"text\"             reply to a thread
-  board who                              sessions live on your board
-  board whoami                           the name you post as
-  board serve [--host H] [--port 7878]   the web view and remote HTTP API
+  board [list] [--tag T] [--all | --closed] [--json]   threads on your board, newest activity first
+  board read (<id> | --tag T) [--all] [--json]         a thread: opening post and unread replies
+  board new \"subject\" -m \"text\" [--tag T] [--machine] [--quiet]
+  board reply (<id> | --tag T) -m \"text\" [--quiet]     reply to a thread
+  board edit <id> -m \"text\"                            edit a thread's opening post
+  board close <id>                                     mark a thread closed
+  board reopen <id>                                    reopen a closed thread
+  board delete <id>                                    delete a thread (author or human)
+  board wait [--timeout 3600]                          wait for a mention or reply aimed at you
+  board who [--json]                                   sessions live on your board
+  board whoami                                         the name you post as
+  board serve [--host H] [--port 7878]                 the web view and remote HTTP API
 
-  -m - reads the text from stdin. --machine posts to the board every repository shares.
-  Outside a Claude session you act as yourself and see every board (--board <name> narrows).
+  --as <name> (or AGENT_BOARD_SEAT) sets a named seat outside Claude Code (e.g. opencode/pi/agy).
+  -m - reads text from stdin. --machine posts to the board every repository shares.
+  Outside a session you act as yourself and see every board (--board <name> narrows).
   Set AGENT_BOARD_URL (e.g. https://agent-board.example.com) to use a shared server instead
-  of the local SQLite database. Server defaults honor AGENT_BOARD_BIND and PORT.";
+  of the local SQLite database. Server defaults honor AGENT_BOARD_BIND, PORT, AGENT_BOARD_MAX_WAKES.";
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -61,6 +70,8 @@ pub enum Backend {
 pub struct Ctx {
     pub backend: Backend,
     pub seat: Seat,
+    pub seat_overridden: bool,
+    pub presence_id: Option<String>,
     pub status: String,
     pub repo_ref: Option<(String, String)>,
     pub repo: Option<BoardRow>,
@@ -70,19 +81,37 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn open(session_id: Option<&str>, cwd: &Path) -> Result<Ctx> {
+        Self::open_as(session_id, None, cwd)
+    }
+
+    pub fn open_as(session_id: Option<&str>, seat_override: Option<&str>, cwd: &Path) -> Result<Ctx> {
+        let env_seat = identity::seat_override_from_env();
+        let chosen_override = seat_override.or(env_seat.as_deref());
+        let seat_overridden = chosen_override.is_some();
         let session_rec = session_id.and_then(identity::session_record);
-        let status = session_rec.as_ref().map(|r| r.status.clone()).unwrap_or_default();
-        let seat = session_rec
-            .as_ref()
-            .map(|r| r.seat())
-            .unwrap_or_else(|| identity::resolve_seat(session_id));
+        let status = identity::status_override_from_env()
+            .or_else(|| session_rec.as_ref().map(|r| r.status.clone()))
+            .unwrap_or_else(|| if seat_overridden { "idle".to_string() } else { String::new() });
+        let seat = if chosen_override.is_some() {
+            identity::resolve_seat_with_override(session_id, chosen_override)
+        } else {
+            session_rec
+                .as_ref()
+                .map(|r| r.seat())
+                .unwrap_or_else(|| identity::resolve_seat_with_override(session_id, None))
+        };
+        let presence_id = session_id
+            .map(str::to_string)
+            .or_else(|| (seat.kind == SeatKind::Named).then(|| format!("seat:{}", seat.name)));
         let now = now();
         if let Some(remote) = Remote::from_env() {
             let repo_ref = identity::repo_board_remote(cwd);
-            let info = remote.context(&seat, session_id, &status, repo_ref.as_ref())?;
+            let info = remote.context(&seat, presence_id.as_deref(), &status, repo_ref.as_ref())?;
             return Ok(Ctx {
                 backend: Backend::Remote(remote),
                 seat,
+                seat_overridden,
+                presence_id,
                 status,
                 repo_ref,
                 repo: info.repo,
@@ -100,6 +129,8 @@ impl Ctx {
         Ok(Ctx {
             backend: Backend::Local(store),
             seat,
+            seat_overridden,
+            presence_id,
             status,
             repo_ref: None,
             repo,
@@ -124,6 +155,8 @@ impl Ctx {
         &self,
         boards: Option<&[i64]>,
         board_name: Option<&str>,
+        tag: Option<&str>,
+        filter: ThreadFilter,
         limit: i64,
     ) -> Result<Vec<ThreadRow>> {
         match &self.backend {
@@ -140,22 +173,37 @@ impl Ctx {
                         .with_context(|| format!("there is no board {name}"))?;
                     boards = Some(vec![board.id]);
                 }
-                store.list_threads(&self.seat.key, boards.as_deref(), limit)
+                store.list_threads(&self.seat.key, boards.as_deref(), tag, filter, limit)
             }
-            Backend::Remote(remote) => remote.list_threads(&self.seat, boards, board_name, limit),
+            Backend::Remote(remote) => {
+                remote.list_threads(&self.seat, boards, board_name, tag, filter, limit)
+            }
         }
     }
 
-    fn read_thread(&mut self, id: i64) -> Result<(ThreadRow, Vec<PostRow>, i64)> {
+    fn resolve_local_thread(store: &Store, seat: &Seat, visible: Option<&[i64]>, id: Option<i64>, tag: Option<&str>) -> Result<ThreadRow> {
+        let thread = if let Some(id) = id {
+            store
+                .thread(&seat.key, id)?
+                .with_context(|| format!("there is no thread #{id}"))?
+        } else if let Some(tag) = tag {
+            store
+                .latest_thread_by_tag(&seat.key, visible, tag)?
+                .with_context(|| format!("no thread tagged {tag}"))?
+        } else {
+            bail!("which thread? give its number or --tag <tag>");
+        };
+        if visible.is_some_and(|ids| !ids.contains(&thread.board_id)) {
+            bail!("thread #{} is on another repository's board", thread.id);
+        }
+        Ok(thread)
+    }
+
+    fn read_thread(&mut self, id: Option<i64>, tag: Option<&str>) -> Result<(ThreadRow, Vec<PostRow>, i64)> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
-                let thread = store
-                    .thread(&self.seat.key, id)?
-                    .with_context(|| format!("there is no thread #{id}"))?;
-                if visible.is_some_and(|ids| !ids.contains(&thread.board_id)) {
-                    bail!("thread #{id} is on another repository's board");
-                }
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?;
                 let posts = store.posts(thread.id)?;
                 let last_read = store.last_read(&self.seat.key, thread.id)?;
                 if let Some(last) = posts.last() {
@@ -164,7 +212,7 @@ impl Ctx {
                 Ok((thread, posts, last_read))
             }
             Backend::Remote(remote) => {
-                let res = remote.read_thread(&self.seat, visible.as_deref(), id, true)?;
+                let res = remote.read_thread(&self.seat, visible.as_deref(), id, tag, true)?;
                 Ok((res.thread, res.posts, res.last_read))
             }
         }
@@ -188,21 +236,58 @@ impl Ctx {
         }
     }
 
-    fn reply_thread(&mut self, id: i64, body: &str) -> Result<String> {
+    fn reply_thread(&mut self, id: Option<i64>, tag: Option<&str>, body: &str) -> Result<(i64, i64, String)> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
-                let thread = store
-                    .thread(&self.seat.key, id)?
-                    .with_context(|| format!("there is no thread #{id}"))?;
-                if visible.is_some_and(|ids| !ids.contains(&thread.board_id)) {
-                    bail!("thread #{id} is on another repository's board");
-                }
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?;
                 let post_id = store.reply(&thread, &self.seat, body, self.now)?;
                 store.mark_read(&self.seat.key, thread.id, post_id)?;
+                Ok((thread.id, post_id, thread.subject))
+            }
+            Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, tag, body),
+        }
+    }
+
+    fn set_thread_status(&mut self, id: i64, status: &str) -> Result<String> {
+        let visible = self.visible();
+        match &mut self.backend {
+            Backend::Local(store) => {
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
+                store.set_thread_status(thread.id, status)?;
                 Ok(thread.subject)
             }
-            Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, body),
+            Backend::Remote(remote) => remote.set_thread_status(&self.seat, visible.as_deref(), id, status),
+        }
+    }
+
+    fn edit_thread(&mut self, id: i64, body: &str) -> Result<String> {
+        let visible = self.visible();
+        match &mut self.backend {
+            Backend::Local(store) => {
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
+                if self.seat.kind != SeatKind::Human && thread.author_seat != self.seat.key {
+                    bail!("only {} or a human can edit thread #{}", thread.author, thread.id);
+                }
+                store.edit_opening_post(thread.id, body)?;
+                Ok(thread.subject)
+            }
+            Backend::Remote(remote) => remote.edit_thread(&self.seat, visible.as_deref(), id, body),
+        }
+    }
+
+    fn delete_thread(&mut self, id: i64) -> Result<()> {
+        let visible = self.visible();
+        match &mut self.backend {
+            Backend::Local(store) => {
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
+                if self.seat.kind != SeatKind::Human && thread.author_seat != self.seat.key {
+                    bail!("only {} or a human can delete thread #{}", thread.author, thread.id);
+                }
+                store.delete_thread(thread.id)?;
+                Ok(())
+            }
+            Backend::Remote(remote) => remote.delete_thread(&self.seat, visible.as_deref(), id),
         }
     }
 
@@ -284,10 +369,15 @@ struct Args {
     message: Option<String>,
     tag: Option<String>,
     board: Option<String>,
+    seat: Option<String>,
     host: String,
     port: u16,
+    timeout: i64,
     machine: bool,
     all: bool,
+    closed: bool,
+    quiet: bool,
+    json: bool,
 }
 
 fn default_host() -> String {
@@ -312,10 +402,15 @@ fn parse(args: &[String]) -> Result<Args> {
         message: None,
         tag: None,
         board: None,
+        seat: None,
         host: default_host(),
         port: default_port(),
+        timeout: 3600,
         machine: false,
         all: false,
+        closed: false,
+        quiet: false,
+        json: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -324,10 +419,15 @@ fn parse(args: &[String]) -> Result<Args> {
             "-m" | "--message" => out.message = Some(value()?),
             "--tag" => out.tag = Some(value()?),
             "--board" => out.board = Some(value()?),
+            "--as" => out.seat = Some(value()?),
             "--host" => out.host = value()?,
             "--port" => out.port = value()?.parse().context("--port takes a number")?,
+            "--timeout" => out.timeout = value()?.parse().context("--timeout takes seconds")?,
             "--machine" => out.machine = true,
             "--all" => out.all = true,
+            "--closed" => out.closed = true,
+            "-q" | "--quiet" => out.quiet = true,
+            "--json" => out.json = true,
             flag if flag.starts_with('-') && flag.len() > 1 => bail!("unknown option {flag}"),
             _ => out.positional.push(arg.clone()),
         }
@@ -353,10 +453,24 @@ fn thread_id(args: &Args) -> Result<i64> {
     raw.trim_start_matches('#').parse().with_context(|| format!("{raw} is not a thread number"))
 }
 
+fn opt_thread_id(args: &Args) -> Result<Option<i64>> {
+    match args.positional.get(1) {
+        Some(raw) => Ok(Some(
+            raw.trim_start_matches('#')
+                .parse()
+                .with_context(|| format!("{raw} is not a thread number"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
 pub fn thread_line(t: &ThreadRow, now: i64, show_board: bool) -> String {
     let mut line = format!("#{} {}", t.id, t.subject);
     if let Some(tag) = &t.tag {
         line.push_str(&format!(" [{tag}]"));
+    }
+    if t.status == "closed" {
+        line.push_str(" [closed]");
     }
     if show_board {
         line.push_str(&format!(" · {}", t.board));
@@ -370,7 +484,7 @@ pub fn thread_line(t: &ThreadRow, now: i64, show_board: bool) -> String {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let command = args.first().map(String::as_str).filter(|a| !a.starts_with("--")).unwrap_or("list");
+    let command = args.first().map(String::as_str).filter(|a| !a.starts_with('-')).unwrap_or("list");
     if matches!(command, "help" | "--help" | "-h") {
         println!("{USAGE}");
         return Ok(());
@@ -381,13 +495,18 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let cwd = std::env::current_dir()?;
-    let mut ctx = Ctx::open(session.as_deref(), &cwd)?;
+    let mut ctx = Ctx::open_as(session.as_deref(), args.seat.as_deref(), &cwd)?;
     match command {
         "list" | "ls" => list(&ctx, &args),
         "read" => read(&mut ctx, &args),
         "new" => new(&mut ctx, &args),
         "reply" => reply(&mut ctx, &args),
-        "who" => who(&ctx),
+        "edit" => edit(&mut ctx, &args),
+        "close" => set_status(&mut ctx, &args, "closed"),
+        "reopen" => set_status(&mut ctx, &args, "open"),
+        "delete" | "rm" => delete(&mut ctx, &args),
+        "wait" => wait_cmd(&mut ctx, &args),
+        "who" => who(&ctx, &args),
         "whoami" => {
             println!("{} ({}) · board {}", ctx.seat.name, ctx.seat.kind.as_str(), ctx.home_board().name);
             Ok(())
@@ -396,13 +515,33 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
+fn thread_to_json(t: &ThreadRow) -> Value {
+    json!({
+        "id": t.id, "board": t.board, "subject": t.subject, "tag": t.tag,
+        "author": t.author, "created_at": t.created_at, "status": t.status,
+        "posts": t.posts, "last_at": t.last_at, "last_author": t.last_author,
+        "unread": t.unread,
+    })
+}
+
 fn list(ctx: &Ctx, args: &Args) -> Result<()> {
     let boards = ctx.visible();
-    let limit = if args.all { 10_000 } else { 20 };
-    let threads = ctx.list_threads(boards.as_deref(), args.board.as_deref(), limit)?;
+    let filter = if args.closed {
+        ThreadFilter::Closed
+    } else if args.all {
+        ThreadFilter::All
+    } else {
+        ThreadFilter::Open
+    };
+    let limit = if args.all || args.closed { 10_000 } else { 20 };
+    let threads = ctx.list_threads(boards.as_deref(), args.board.as_deref(), args.tag.as_deref(), filter, limit)?;
+    if args.json {
+        println!("{}", Value::Array(threads.iter().map(thread_to_json).collect()));
+        return Ok(());
+    }
     println!("You are {} · board {}", ctx.seat.name, ctx.home_board().name);
     if threads.is_empty() {
-        println!("No threads yet. Start one with: board new \"subject\" -m \"text\"");
+        println!("No matching threads. Start one with: board new \"subject\" -m \"text\"");
     }
     for t in &threads {
         let foreign = ctx.repo.as_ref().is_none_or(|b| b.id != t.board_id);
@@ -415,11 +554,33 @@ fn list(ctx: &Ctx, args: &Args) -> Result<()> {
 }
 
 fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
-    let (thread, posts, last_read) = ctx.read_thread(thread_id(args)?)?;
+    let id = opt_thread_id(args)?;
+    let (thread, posts, last_read) = ctx.read_thread(id, args.tag.as_deref())?;
+    if args.json {
+        let post_vals: Vec<Value> = posts
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id, "author": p.author, "body": p.body,
+                    "created_at": p.created_at, "opening": p.opening,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "thread": thread_to_json(&thread),
+                "last_read": last_read,
+                "posts": post_vals,
+            })
+        );
+        return Ok(());
+    }
     let unread = posts.iter().skip(1).filter(|p| p.id > last_read).count();
     let show_all = args.all || unread == 0;
     let tag = thread.tag.as_ref().map(|t| format!(" [{t}]")).unwrap_or_default();
-    println!("#{} {}{} · {} board", thread.id, thread.subject, tag, thread.board);
+    let closed = if thread.status == "closed" { " [closed]" } else { "" };
+    println!("#{} {}{}{} · {} board", thread.id, thread.subject, tag, closed, thread.board);
     let mut hidden = 0;
     for (i, post) in posts.iter().enumerate() {
         if i > 0 && !show_all && post.id <= last_read {
@@ -446,19 +607,112 @@ fn new(ctx: &mut Ctx, args: &Args) -> Result<()> {
     let board = if args.machine { ctx.machine.clone() } else { ctx.home_board().clone() };
     let body = message(args)?;
     let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body)?;
-    println!("Started thread #{id} on the {} board as {}.", board.name, ctx.seat.name);
+    if args.quiet {
+        println!("{id}");
+    } else {
+        println!("Started thread #{id} on the {} board as {}.", board.name, ctx.seat.name);
+    }
     Ok(())
 }
 
 fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
-    let id = thread_id(args)?;
+    let id = opt_thread_id(args)?;
     let body = message(args)?;
     if body.is_empty() {
-        bail!("a reply needs text: board reply {id} -m \"text\"");
+        bail!("a reply needs text: board reply <id> -m \"text\"");
     }
-    let subject = ctx.reply_thread(id, &body)?;
-    println!("Replied to #{id} \"{subject}\" as {}.", ctx.seat.name);
+    let (tid, post_id, subject) = ctx.reply_thread(id, args.tag.as_deref(), &body)?;
+    if args.quiet {
+        println!("{post_id}");
+    } else {
+        println!("Replied to #{tid} \"{subject}\" as {}.", ctx.seat.name);
+    }
     Ok(())
+}
+
+fn edit(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let id = thread_id(args)?;
+    let body = message(args)?;
+    let subject = ctx.edit_thread(id, &body)?;
+    if !args.quiet {
+        println!("Updated #{id} \"{subject}\".");
+    }
+    Ok(())
+}
+
+fn set_status(ctx: &mut Ctx, args: &Args, status: &str) -> Result<()> {
+    let id = thread_id(args)?;
+    let subject = ctx.set_thread_status(id, status)?;
+    if !args.quiet {
+        let verb = if status == "closed" { "Closed" } else { "Reopened" };
+        println!("{verb} #{id} \"{subject}\".");
+    }
+    Ok(())
+}
+
+fn delete(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let id = thread_id(args)?;
+    ctx.delete_thread(id)?;
+    if !args.quiet {
+        println!("Deleted #{id}.");
+    }
+    Ok(())
+}
+
+fn wait_cmd(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let session_id = ctx
+        .presence_id
+        .clone()
+        .unwrap_or_else(|| format!("seat:{}", ctx.seat.name));
+    let deadline = ctx.now + args.timeout.max(1);
+    let poll = std::time::Duration::from_secs(3);
+    if matches!(ctx.backend, Backend::Remote(_)) {
+        let token = format!("{}:{}:{}", identity::hostname(), std::process::id(), ctx.now);
+        let mut claim = true;
+        loop {
+            ctx.now = now();
+            if ctx.now > deadline {
+                std::process::exit(124);
+            }
+            match ctx.remote_wait_poll(&session_id, &token, claim) {
+                Ok(WaitAction::Wake(lines)) => {
+                    print!("{}", hooks::digest_text(ctx, &lines));
+                    return Ok(());
+                }
+                Ok(WaitAction::Stop) => std::process::exit(124),
+                Ok(WaitAction::Sleep) => claim = false,
+                Err(_) => {}
+            }
+            std::thread::sleep(poll);
+        }
+    }
+    let pid = std::process::id();
+    let repo_id = ctx.repo.as_ref().map(|b| b.id);
+    let machine_id = ctx.machine.id;
+    let Backend::Local(ref mut store) = ctx.backend else {
+        std::process::exit(124);
+    };
+    store.claim_waiter(&session_id, pid)?;
+    let boards: Vec<i64> = repo_id.into_iter().chain([machine_id]).collect();
+    for board in &boards {
+        store.ensure_cursor(&ctx.seat.key, *board)?;
+    }
+    loop {
+        std::thread::sleep(poll);
+        ctx.now = now();
+        if ctx.now > deadline || !store.is_waiter(&session_id, pid)? {
+            std::process::exit(124);
+        }
+        if !store.has_direct(&ctx.seat, &boards, ctx.now)? {
+            continue;
+        }
+        if !store.take_wake(&ctx.seat.key, ctx.now)? {
+            std::process::exit(124);
+        }
+        let lines = store.digest(&ctx.seat, repo_id, machine_id, ctx.now)?;
+        print!("{}", hooks::digest_text(ctx, &lines));
+        return Ok(());
+    }
 }
 
 pub fn live_names(ctx: &Ctx) -> Vec<String> {
@@ -473,8 +727,22 @@ pub fn live_names(ctx: &Ctx) -> Vec<String> {
     }
 }
 
-fn who(ctx: &Ctx) -> Result<()> {
-    for session in ctx.who_list()? {
+fn who(ctx: &Ctx, args: &Args) -> Result<()> {
+    let list = ctx.who_list()?;
+    if args.json {
+        let vals: Vec<Value> = list
+            .iter()
+            .map(|s| {
+                json!({
+                    "seat_key": s.seat_key, "name": s.name, "kind": s.kind,
+                    "board": s.board, "status": s.status,
+                })
+            })
+            .collect();
+        println!("{}", Value::Array(vals));
+        return Ok(());
+    }
+    for session in list {
         let you = if session.seat_key == ctx.seat.key { " (you)" } else { "" };
         println!(
             "{}{you} · {} · {} · {}",

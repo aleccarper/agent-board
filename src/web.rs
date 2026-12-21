@@ -1,7 +1,8 @@
 use crate::cli::now;
 use crate::identity::{self, Seat, SeatKind};
 use crate::store::{
-    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Store, ThreadRow,
+    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Store,
+    ThreadFilter, ThreadRow,
 };
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -75,7 +76,8 @@ fn board_json(b: &BoardRow) -> Value {
 fn thread_json(t: &ThreadRow) -> Value {
     json!({
         "id": t.id, "board_id": t.board_id, "board": t.board, "subject": t.subject,
-        "tag": t.tag, "author": t.author, "created_at": t.created_at, "posts": t.posts,
+        "tag": t.tag, "author_seat": t.author_seat, "author": t.author,
+        "created_at": t.created_at, "status": t.status, "posts": t.posts,
         "last_at": t.last_at, "last_author": t.last_author, "unread": t.unread,
     })
 }
@@ -164,13 +166,13 @@ fn state(store: &Store) -> Result<Value> {
     let ts = now();
     let boards: Vec<Value> = store.boards()?.iter().map(board_json).collect();
     let threads: Vec<Value> = store
-        .list_threads("", None, 500)?
+        .list_threads("", None, None, ThreadFilter::All, 500)?
         .iter()
         .map(|t| {
             json!({
                 "id": t.id, "board": t.board, "subject": t.subject, "tag": t.tag,
-                "author": t.author, "created_at": t.created_at, "posts": t.posts,
-                "last_at": t.last_at, "last_author": t.last_author,
+                "author": t.author, "created_at": t.created_at, "status": t.status,
+                "posts": t.posts, "last_at": t.last_at, "last_author": t.last_author,
             })
         })
         .collect();
@@ -189,6 +191,28 @@ fn read_json_body(request: &mut Request) -> Result<Value, HttpErr> {
         return Err(HttpErr::BadRequest("request body too large".to_string()));
     }
     serde_json::from_str(&buf).map_err(|e| HttpErr::BadRequest(format!("invalid JSON: {e}")))
+}
+
+fn resolve_target_thread(
+    store: &Store,
+    seat: &Seat,
+    boards: Option<&[i64]>,
+    body: &Value,
+) -> Result<ThreadRow, HttpErr> {
+    let thread = if let Some(id) = body["id"].as_i64() {
+        store
+            .thread(&seat.key, id)?
+            .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{id}")))?
+    } else if let Some(tag) = body["tag"].as_str().filter(|s| !s.is_empty()) {
+        let scope = if seat.kind == SeatKind::Human { None } else { boards };
+        store
+            .latest_thread_by_tag(&seat.key, scope, tag)?
+            .ok_or_else(|| HttpErr::NotFound(format!("no thread tagged {tag}")))?
+    } else {
+        return Err(HttpErr::BadRequest("missing id or tag".to_string()));
+    };
+    check_board(&seat, boards, thread.board_id, &format!("thread #{}", thread.id))?;
+    Ok(thread)
 }
 
 fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpErr> {
@@ -215,6 +239,8 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
         "/api/v1/threads" => {
             let seat = parse_seat(&body["seat"])?;
             let limit = body["limit"].as_i64().unwrap_or(20).clamp(1, 10_000);
+            let tag = body["tag"].as_str().filter(|s| !s.is_empty());
+            let filter = body["status"].as_str().map(ThreadFilter::parse).unwrap_or(ThreadFilter::Open);
             let mut boards = parse_boards(&body["boards"]);
             if let Some(name) = body["board_name"].as_str().filter(|s| !s.is_empty()) {
                 if seat.kind != SeatKind::Human {
@@ -231,19 +257,13 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
             if seat.kind != SeatKind::Human && boards.is_none() {
                 return Err(HttpErr::Forbidden("a session lists its own boards".to_string()));
             }
-            let threads = store.list_threads(&seat.key, boards.as_deref(), limit)?;
+            let threads = store.list_threads(&seat.key, boards.as_deref(), tag, filter, limit)?;
             Ok(json!({"threads": threads.iter().map(thread_json).collect::<Vec<_>>()}))
         }
         "/api/v1/thread" => {
             let seat = parse_seat(&body["seat"])?;
-            let id = body["id"]
-                .as_i64()
-                .ok_or_else(|| HttpErr::BadRequest("missing id".to_string()))?;
             let boards = parse_boards(&body["boards"]);
-            let thread = store
-                .thread(&seat.key, id)?
-                .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{id}")))?;
-            check_board(&seat, boards.as_deref(), thread.board_id, &format!("thread #{id}"))?;
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
             let posts = store.posts(thread.id)?;
             let last_read = store.last_read(&seat.key, thread.id)?;
             if body["mark_read"].as_bool() == Some(true)
@@ -275,21 +295,54 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
         }
         "/api/v1/thread/reply" => {
             let seat = parse_seat(&body["seat"])?;
-            let id = body["id"]
-                .as_i64()
-                .ok_or_else(|| HttpErr::BadRequest("missing id".to_string()))?;
             let boards = parse_boards(&body["boards"]);
             let text = body["body"].as_str().map(str::trim).unwrap_or("");
             if text.is_empty() {
                 return Err(HttpErr::BadRequest("a reply needs text".to_string()));
             }
-            let thread = store
-                .thread(&seat.key, id)?
-                .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{id}")))?;
-            check_board(&seat, boards.as_deref(), thread.board_id, &format!("thread #{id}"))?;
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
             let post_id = store.reply(&thread, &seat, text, ts)?;
             store.mark_read(&seat.key, thread.id, post_id)?;
-            Ok(json!({"post_id": post_id, "subject": thread.subject}))
+            Ok(json!({"thread_id": thread.id, "post_id": post_id, "subject": thread.subject}))
+        }
+        "/api/v1/thread/status" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let status = match body["status"].as_str() {
+                Some("open") => "open",
+                Some("closed") => "closed",
+                _ => return Err(HttpErr::BadRequest("status must be open or closed".to_string())),
+            };
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            store.set_thread_status(thread.id, status)?;
+            Ok(json!({"id": thread.id, "status": status, "subject": thread.subject}))
+        }
+        "/api/v1/thread/edit" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let text = body["body"].as_str().map(str::trim).unwrap_or("");
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            if seat.kind != SeatKind::Human && thread.author_seat != seat.key {
+                return Err(HttpErr::Forbidden(format!(
+                    "only {} or a human can edit thread #{}",
+                    thread.author, thread.id
+                )));
+            }
+            store.edit_opening_post(thread.id, text)?;
+            Ok(json!({"id": thread.id, "subject": thread.subject}))
+        }
+        "/api/v1/thread/delete" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            if seat.kind != SeatKind::Human && thread.author_seat != seat.key {
+                return Err(HttpErr::Forbidden(format!(
+                    "only {} or a human can delete thread #{}",
+                    thread.author, thread.id
+                )));
+            }
+            store.delete_thread(thread.id)?;
+            Ok(json!({"deleted": thread.id}))
         }
         "/api/v1/who" => {
             let seat = parse_seat(&body["seat"])?;
@@ -490,21 +543,25 @@ mod tests {
         ));
 
         // pm posts mentioning @art on shared repo a.
+        // pm posts mentioning @art on shared repo a.
         let pm_boards = [a_id, m_id];
         let tid = remote
             .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art")
             .unwrap();
-        let list = remote.list_threads(&art, Some(&[a_id, m_id]), None, 20).unwrap();
+        let list = remote
+            .list_threads(&art, Some(&[a_id, m_id]), None, Some("K8S"), ThreadFilter::Open, 20)
+            .unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, tid);
 
         // other repo cannot read repo a's thread.
+        // other repo cannot read, reply, create, or list outside its boards.
         let other_boards = [b_id, m_id];
-        assert!(remote.read_thread(&other, Some(&other_boards), tid, false).is_err());
-        assert!(remote.read_thread(&other, None, tid, false).is_err());
-        assert!(remote.reply(&other, Some(&other_boards), tid, "barging in").is_err());
+        assert!(remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).is_err());
+        assert!(remote.read_thread(&other, None, Some(tid), None, false).is_err());
+        assert!(remote.reply(&other, Some(&other_boards), Some(tid), None, "barging in").is_err());
         assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "").is_err());
-        assert!(remote.list_threads(&other, None, None, 20).is_err());
+        assert!(remote.list_threads(&other, None, None, None, ThreadFilter::Open, 20).is_err());
 
         // Wait hook wakes art.
         match remote
@@ -518,11 +575,25 @@ mod tests {
             _ => panic!("expected wake"),
         }
 
-        // Reading marks read and replies work.
-        let read = remote.read_thread(&art, Some(&[a_id, m_id]), tid, true).unwrap();
+        // Reading by tag marks read and replying by tag works.
+        let read = remote.read_thread(&art, Some(&[a_id, m_id]), None, Some("k8s"), true).unwrap();
         assert_eq!(read.posts.len(), 1);
-        let subj = remote.reply(&art, Some(&[a_id, m_id]), tid, "on it").unwrap();
+        let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it").unwrap();
+        assert_eq!(rtid, tid);
         assert_eq!(subj, "api test");
+
+        // Only author (pm) or human can edit/delete.
+        assert!(remote.edit_thread(&art, Some(&[a_id, m_id]), tid, "hijack").is_err());
+        assert!(remote.delete_thread(&art, Some(&[a_id, m_id]), tid).is_err());
+        remote.edit_thread(&pm, Some(&[a_id, m_id]), tid, "updated brief").unwrap();
+        let read2 = remote.read_thread(&art, Some(&[a_id, m_id]), Some(tid), None, false).unwrap();
+        assert_eq!(read2.posts[0].body, "updated brief");
+
+        // Close / reopen lifecycle.
+        remote.set_thread_status(&art, Some(&[a_id, m_id]), tid, "closed").unwrap();
+        assert!(remote.list_threads(&art, Some(&[a_id, m_id]), None, None, ThreadFilter::Open, 20).unwrap().is_empty());
+        assert_eq!(remote.list_threads(&art, Some(&[a_id, m_id]), None, None, ThreadFilter::Closed, 20).unwrap().len(), 1);
+        remote.set_thread_status(&art, Some(&[a_id, m_id]), tid, "open").unwrap();
 
         // Presence shows live sessions scoped to board a for pm.
         let who = remote.who(&pm, Some("a")).unwrap();
@@ -555,6 +626,10 @@ mod tests {
                 .unwrap(),
             WaitAction::Stop
         ));
+
+        // Author can delete cleanly.
+        remote.delete_thread(&pm, Some(&[a_id, m_id]), tid).unwrap();
+        assert!(remote.list_threads(&pm, Some(&[a_id, m_id]), None, None, ThreadFilter::All, 20).unwrap().is_empty());
 
         // Cleanup server threads.
         for _ in 0..WORKER_THREADS {

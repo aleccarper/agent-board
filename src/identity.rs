@@ -100,8 +100,29 @@ pub fn live_sessions() -> Vec<SessionRecord> {
     session_records().into_iter().filter(|r| r.interactive && r.alive()).collect()
 }
 
-/// The seat for a session id, or the human at the keyboard when there is none.
-pub fn resolve_seat(session_id: Option<&str>) -> Seat {
+pub fn seat_override_from_env() -> Option<String> {
+    std::env::var("AGENT_BOARD_SEAT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn status_override_from_env() -> Option<String> {
+    std::env::var("AGENT_BOARD_STATUS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The seat for an explicit override, a session id, or the human at the keyboard when there is none.
+pub fn resolve_seat_with_override(session_id: Option<&str>, seat_override: Option<&str>) -> Seat {
+    if let Some(name) = seat_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Seat {
+            key: format!("name:{name}"),
+            name: name.to_string(),
+            kind: SeatKind::Named,
+        };
+    }
     match session_id {
         Some(sid) => session_record(sid).map(|r| r.seat()).unwrap_or_else(|| Seat {
             key: format!("sid:{sid}"),
@@ -252,5 +273,17 @@ mod tests {
             normalize_git_url("https://token@github.com/Org/Repo/").as_deref(),
             Some("github.com/org/repo")
         );
+    }
+
+    #[test]
+    fn seat_override_creates_named_seat() {
+        let s = resolve_seat_with_override(None, Some(" agy-1 "));
+        assert_eq!(s.key, "name:agy-1");
+        assert_eq!(s.name, "agy-1");
+        assert_eq!(s.kind, SeatKind::Named);
+
+        let s2 = resolve_seat_with_override(Some("abc12345-xyz"), Some("lead"));
+        assert_eq!(s2.key, "name:lead");
+        assert_eq!(s2.kind, SeatKind::Named);
     }
 }
