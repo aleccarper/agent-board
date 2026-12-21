@@ -50,6 +50,7 @@
   .author { font-weight: 600; }
   .where { color: var(--accent); cursor: pointer; }
   .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+  .body a { color: var(--accent); }
   .empty { color: var(--soft); padding: 24px 16px; }
   .who { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); flex: none; }
@@ -95,6 +96,22 @@ const ago = t => {
 };
 const hue = name => { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 
+function bodyNode(text) {
+  const body = el('div', 'body');
+  text.split(/(https?:\/\/[^\s<>"')\]]+)/).forEach((part, i) => {
+    if (i % 2 === 0) { body.append(part); return; }
+    const trail = part.match(/[.,;:!?]+$/);
+    const url = trail ? part.slice(0, -trail[0].length) : part;
+    const link = el('a', '', url);
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    body.append(link);
+    if (trail) body.append(trail[0]);
+  });
+  return body;
+}
+
 function postNode(p, inThread) {
   const node = el('div', 'post' + (p.opening ? '' : ' reply') + (fresh.has(p.id) ? ' new' : ''));
   const head = el('div', 'head');
@@ -108,7 +125,7 @@ function postNode(p, inThread) {
   }
   head.append(el('span', 'meta', ago(p.created_at)));
   node.append(head);
-  if (p.body) node.append(el('div', 'body', p.body));
+  if (p.body) node.append(bodyNode(p.body));
   if (fresh.has(p.id)) setTimeout(() => { node.classList.remove('new'); fresh.delete(p.id); }, 60);
   return node;
 }
