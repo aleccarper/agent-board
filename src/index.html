@@ -42,6 +42,8 @@
   .posthead { font-size: 10px; border-bottom: 1px solid #98AAB1; padding-bottom: 3px; margin-bottom: 6px;
     display: flex; justify-content: space-between; gap: 10px; }
   .postbody { font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .files { margin-top: 10px; border-top: 1px dashed #98AAB1; padding-top: 6px; font-size: 11px; line-height: 18px; }
+  .files img { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
   .spacer td { background: #D1D7DC; height: 5px; padding: 0; }
   .online { color: #006600; }
   .new td { animation: flash 3s ease-out; }
@@ -137,6 +139,40 @@ function bodyNode(text) {
     if (trail) body.append(trail[0]);
   });
   return body;
+}
+
+const fileSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+
+function filesNode(files) {
+  const box = el('div', 'files');
+  box.append(el('b', '', files.length === 1 ? 'Attachment' : 'Attachments'));
+  files.forEach(f => {
+    const line = el('div');
+    const facts = ` · ${fileSize(f.size)}` + (f.lines == null ? '' : ` · ${f.lines} lines`);
+    if (f.gone) {
+      line.append(f.name + facts + ' · no longer kept');
+      box.append(line);
+      return;
+    }
+    const open = text => {
+      const a = el('a', '', text);
+      a.href = '/file?id=' + f.id;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      return a;
+    };
+    line.append(open(f.name), facts);
+    if (f.mime.startsWith('image/')) {
+      const img = el('img');
+      img.src = '/file?id=' + f.id;
+      img.alt = f.name;
+      const a = open('');
+      a.append(img);
+      line.append(a);
+    }
+    box.append(line);
+  });
+  return box;
 }
 
 function table(headers) {
@@ -256,6 +292,7 @@ function topicRows(t, threads, showForum) {
     const name = el('td', 'row1');
     name.append(link(x.subject, '#/t/' + x.id, 'title'));
     if (x.tag) name.append(el('span', 'tag', '[' + x.tag + ']'));
+    if (x.files) name.append(el('span', 'small', ` (${x.files} file${x.files === 1 ? '' : 's'})`));
     if (showForum) {
       name.append(el('br'));
       const where = el('span', 'small', 'in ');
@@ -303,6 +340,7 @@ function postRows(t, posts, withTopic) {
     head.append(left, el('span', '', '#' + p.id));
     message.append(head);
     if (p.body) message.append(bodyNode(p.body));
+    if (p.files.length) message.append(filesNode(p.files));
     tr.append(author, message);
     t.append(tr);
     const spacer = el('tr', 'spacer');

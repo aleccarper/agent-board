@@ -1,7 +1,8 @@
+use crate::files::{Attachment, KEEP_AFTER_CLOSE_SECS};
 use crate::identity::{Seat, mentions};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const MACHINE_KEY: &str = "machine";
@@ -64,7 +65,11 @@ CREATE TABLE IF NOT EXISTS shares(
 CREATE TABLE IF NOT EXISTS threads(
     id INTEGER PRIMARY KEY, board_id INTEGER NOT NULL, subject TEXT NOT NULL, tag TEXT,
     author_seat TEXT NOT NULL, author_name TEXT NOT NULL, created_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open');
+    status TEXT NOT NULL DEFAULT 'open', closed_at INTEGER);
+CREATE TABLE IF NOT EXISTS files(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, name TEXT NOT NULL,
+    mime TEXT NOT NULL, size INTEGER NOT NULL, lines INTEGER, gone INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS files_by_post ON files(post_id);
 CREATE TABLE IF NOT EXISTS posts(
     id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL, board_id INTEGER NOT NULL,
     author_seat TEXT NOT NULL, author_name TEXT NOT NULL, body TEXT NOT NULL,
@@ -95,6 +100,19 @@ CREATE TABLE IF NOT EXISTS thread_reads(
 
 pub struct Store {
     conn: Connection,
+    /// Attachments live here as `<file id>/<name>`.
+    files_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub id: i64,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub lines: Option<i64>,
+    /// The content was deleted after its thread had been closed for a while.
+    pub gone: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +146,7 @@ pub struct ThreadRow {
     pub last_at: i64,
     pub last_author: String,
     pub unread: i64,
+    pub files: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +159,7 @@ pub struct PostRow {
     pub body: String,
     pub created_at: i64,
     pub opening: bool,
+    pub files: Vec<FileRow>,
 }
 
 /// One thread with posts a seat has not been told about yet.
@@ -154,6 +174,7 @@ pub struct DigestLine {
     pub mentions_you: bool,
     /// The seat has posted in this thread, so the new posts are part of its own conversation.
     pub yours: bool,
+    pub files: i64,
 }
 
 const THREAD_COLUMNS: &str = "
@@ -163,7 +184,8 @@ SELECT t.id, t.board_id, b.name, t.subject, t.tag, t.author_seat, t.author_name,
     lp.created_at, lp.author_name,
     (SELECT COUNT(*) FROM posts p WHERE p.thread_id = t.id AND p.author_seat != ?1
         AND p.id > COALESCE((SELECT last_post_id FROM thread_reads r
-                             WHERE r.seat = ?1 AND r.thread_id = t.id), 0))
+                             WHERE r.seat = ?1 AND r.thread_id = t.id), 0)),
+    (SELECT COUNT(*) FROM files f JOIN posts p ON p.id = f.post_id WHERE p.thread_id = t.id)
 FROM threads t
 JOIN boards b ON b.id = t.board_id
 JOIN posts lp ON lp.id = (SELECT MAX(id) FROM posts WHERE thread_id = t.id)";
@@ -190,6 +212,7 @@ fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
         last_at: r.get(10)?,
         last_author: r.get(11)?,
         unread: r.get(12)?,
+        files: r.get(13)?,
     })
 }
 
@@ -203,7 +226,67 @@ fn post_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PostRow> {
         body: r.get(5)?,
         created_at: r.get(6)?,
         opening: r.get(7)?,
+        files: Vec::new(),
     })
+}
+
+fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        mime: r.get(2)?,
+        size: r.get(3)?,
+        lines: r.get(4)?,
+        gone: r.get(5)?,
+    })
+}
+
+/// Fills in the files of posts sorted by id.
+fn with_files(conn: &Connection, mut posts: Vec<PostRow>) -> Result<Vec<PostRow>> {
+    let (Some(first), Some(last)) = (posts.first().map(|p| p.id), posts.last().map(|p| p.id)) else {
+        return Ok(posts);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, name, mime, size, lines, gone, post_id FROM files
+         WHERE post_id BETWEEN ?1 AND ?2 ORDER BY id",
+    )?;
+    let mut rows = stmt.query([first, last])?;
+    while let Some(r) = rows.next()? {
+        let post_id: i64 = r.get(6)?;
+        if let Ok(at) = posts.binary_search_by_key(&post_id, |p| p.id) {
+            posts[at].files.push(file_row(r)?);
+        }
+    }
+    Ok(posts)
+}
+
+/// Records a post's files and writes their content. On an error the caller's transaction undoes
+/// the rows, and the folders already written are removed here.
+fn insert_files(conn: &Connection, dir: &Path, post_id: i64, files: &[Attachment]) -> Result<()> {
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut store_one = |f: &Attachment| -> Result<()> {
+        conn.execute(
+            "INSERT INTO files(post_id, name, mime, size, lines) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![post_id, f.name, f.mime, f.bytes.len() as i64, f.lines],
+        )?;
+        let folder = dir.join(conn.last_insert_rowid().to_string());
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        written.push(folder.clone());
+        let path = folder.join(&f.name);
+        std::fs::write(&path, &f.bytes).with_context(|| format!("writing {}", path.display()))?;
+        // Read-only: the copy is what the author posted, and a reader should not change it.
+        let mut mode = std::fs::metadata(&path)?.permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&path, mode)?;
+        Ok(())
+    };
+    let result = files.iter().try_for_each(&mut store_one);
+    if result.is_err() {
+        for folder in &written {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+    result
 }
 
 fn insert_post(
@@ -236,14 +319,15 @@ impl Store {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(3000))?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
-        Self::init(conn)
+        Self::init(conn, path.with_extension("files"))
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(conn: Connection, files_dir: PathBuf) -> Result<Store> {
         conn.execute_batch(SCHEMA)?;
         // Idempotent migration for databases created before threads.status existed.
         let _ = conn.execute("ALTER TABLE threads ADD COLUMN status TEXT NOT NULL DEFAULT 'open'", []);
-        Ok(Store { conn })
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN closed_at INTEGER", []);
+        Ok(Store { conn, files_dir })
     }
 
     /// Finds or creates a board. Two repositories with the same folder name get distinct boards.
@@ -376,6 +460,20 @@ impl Store {
         body: &str,
         now: i64,
     ) -> Result<i64> {
+        self.new_thread_with(board_id, seat, subject, tag, body, &[], now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_thread_with(
+        &mut self,
+        board_id: i64,
+        seat: &Seat,
+        subject: &str,
+        tag: Option<&str>,
+        body: &str,
+        files: &[Attachment],
+        now: i64,
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO threads(board_id, subject, tag, author_seat, author_name, created_at)
@@ -383,16 +481,68 @@ impl Store {
             params![board_id, subject, tag, seat.key, seat.name, now],
         )?;
         let thread_id = tx.last_insert_rowid();
-        insert_post(&tx, thread_id, board_id, seat, &format!("{subject}\n{body}"), body, now)?;
+        let post_id =
+            insert_post(&tx, thread_id, board_id, seat, &format!("{subject}\n{body}"), body, now)?;
+        insert_files(&tx, &self.files_dir, post_id, files)?;
         tx.commit()?;
         Ok(thread_id)
     }
 
     pub fn reply(&mut self, thread: &ThreadRow, seat: &Seat, body: &str, now: i64) -> Result<i64> {
+        self.reply_with(thread, seat, body, &[], now)
+    }
+
+    pub fn reply_with(
+        &mut self,
+        thread: &ThreadRow,
+        seat: &Seat,
+        body: &str,
+        files: &[Attachment],
+        now: i64,
+    ) -> Result<i64> {
         let tx = self.conn.transaction()?;
         let post_id = insert_post(&tx, thread.id, thread.board_id, seat, body, body, now)?;
+        insert_files(&tx, &self.files_dir, post_id, files)?;
         tx.commit()?;
         Ok(post_id)
+    }
+
+    /// A file with the thread it was posted in.
+    pub fn file(&self, id: i64) -> Result<Option<(FileRow, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT f.id, f.name, f.mime, f.size, f.lines, f.gone, p.thread_id
+                 FROM files f JOIN posts p ON p.id = f.post_id WHERE f.id = ?1",
+                [id],
+                |r| Ok((file_row(r)?, r.get(6)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn file_path(&self, file: &FileRow) -> PathBuf {
+        self.files_dir.join(file.id.to_string()).join(&file.name)
+    }
+
+    /// Deletes the content of files whose thread has been closed long enough.
+    pub fn sweep_files(&mut self, now: i64) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE files SET gone = 1 WHERE gone = 0 AND post_id IN (
+                SELECT p.id FROM posts p JOIN threads t ON t.id = p.thread_id
+                WHERE t.status = 'closed' AND t.closed_at <= ?1)
+             RETURNING id",
+        )?;
+        let ids = stmt
+            .query_map([now - KEEP_AFTER_CLOSE_SECS], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.remove_folders(&ids);
+        Ok(())
+    }
+
+    fn remove_folders(&self, ids: &[i64]) {
+        for id in ids {
+            let _ = std::fs::remove_dir_all(self.files_dir.join(id.to_string()));
+        }
     }
 
     pub fn thread(&self, seat_key: &str, id: i64) -> Result<Option<ThreadRow>> {
@@ -451,11 +601,15 @@ impl Store {
         Ok(self.list_threads(seat_key, boards, Some(tag), ThreadFilter::All, 1)?.into_iter().next())
     }
 
-    pub fn set_thread_status(&mut self, id: i64, status: &str) -> Result<bool> {
+    pub fn set_thread_status(&mut self, id: i64, status: &str, now: i64) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE threads SET status = ?2 WHERE id = ?1",
-            params![id, status],
+            "UPDATE threads SET status = ?2,
+                closed_at = CASE WHEN ?2 != 'closed' THEN NULL
+                                 WHEN status = 'closed' THEN closed_at ELSE ?3 END
+             WHERE id = ?1",
+            params![id, status, now],
         )?;
+        self.sweep_files(now)?;
         Ok(changed > 0)
     }
 
@@ -491,10 +645,18 @@ impl Store {
             "DELETE FROM mentions WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)",
             [thread_id],
         )?;
+        let file_ids = tx
+            .prepare(
+                "DELETE FROM files WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)
+                 RETURNING id",
+            )?
+            .query_map([thread_id], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute("DELETE FROM posts WHERE thread_id = ?1", [thread_id])?;
         tx.execute("DELETE FROM thread_reads WHERE thread_id = ?1", [thread_id])?;
         let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
         tx.commit()?;
+        self.remove_folders(&file_ids);
         Ok(deleted > 0)
     }
 
@@ -502,7 +664,7 @@ impl Store {
         let sql = format!("{POST_COLUMNS} WHERE p.thread_id = ?1 ORDER BY p.id");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([thread_id], post_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        with_files(&self.conn, rows)
     }
 
     /// The newest `limit` posts after `after`, oldest first.
@@ -513,7 +675,7 @@ impl Store {
             .query_map(params![after, limit], post_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
-        Ok(rows)
+        with_files(&self.conn, rows)
     }
 
     pub fn last_read(&self, seat_key: &str, thread_id: i64) -> Result<i64> {
@@ -738,7 +900,8 @@ impl Store {
                 "SELECT p.thread_id, t.subject, t.tag, b.name, p.author_name,
                     EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?4),
                     EXISTS(SELECT 1 FROM posts mine
-                           WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3)
+                           WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?3),
+                    (SELECT COUNT(*) FROM files f WHERE f.post_id = p.id)
                  FROM posts p
                  JOIN threads t ON t.id = p.thread_id
                  JOIN boards b ON b.id = p.board_id
@@ -773,12 +936,14 @@ impl Store {
                             new_posts: 0,
                             mentions_you: false,
                             yours: r.get(6)?,
+                            files: 0,
                         });
                         lines.len() - 1
                     }
                 };
                 let line = &mut lines[at];
                 line.new_posts += 1;
+                line.files += r.get::<_, i64>(7)?;
                 line.mentions_you |= mentioned;
                 if !line.authors.contains(&author) {
                     line.authors.push(author);
@@ -800,7 +965,8 @@ mod tests {
     }
 
     fn store() -> Store {
-        Store::init(Connection::open_in_memory().expect("in-memory db")).expect("schema")
+        let nowhere = PathBuf::from("/nonexistent/agent-board-test");
+        Store::init(Connection::open_in_memory().expect("in-memory db"), nowhere).expect("schema")
     }
 
     fn subjects(lines: &[DigestLine]) -> Vec<&str> {
@@ -955,6 +1121,48 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_a_fixed_copy_that_goes_with_its_thread() {
+        let dir = std::env::temp_dir().join(format!("agent-board-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("proposal.md");
+        std::fs::write(&source, "give $10\nget $10\n").unwrap();
+        let mut s = Store::open(&dir.join("board.db")).unwrap();
+        let (art, pm) = (seat("art"), seat("pm"));
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        s.ensure_cursor(&art.key, repo).unwrap();
+
+        let files = [crate::files::load(&source).unwrap()];
+        let id = s.new_thread_with(repo, &pm, "referrals", None, "see file", &files, 10).unwrap();
+        std::fs::write(&source, "changed later").unwrap();
+        let thread = s.thread(&art.key, id).unwrap().unwrap();
+        s.reply_with(&thread, &pm, "and again", &files, 11).unwrap();
+
+        assert_eq!(s.digest(&art, Some(repo), 99, 12).unwrap()[0].files, 2);
+        assert_eq!(s.thread(&art.key, id).unwrap().unwrap().files, 2);
+        let posts = s.posts(id).unwrap();
+        assert_eq!((posts[0].files.len(), posts[1].files.len()), (1, 1));
+        let file = posts[0].files[0].clone();
+        assert_eq!((file.name.as_str(), file.lines), ("proposal.md", Some(2)));
+        let path = s.file_path(&file);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "give $10\nget $10\n");
+        assert_eq!(s.file(file.id).unwrap().unwrap().1, id);
+
+        s.set_thread_status(id, "closed", 100).unwrap();
+        s.sweep_files(100 + KEEP_AFTER_CLOSE_SECS - 1).unwrap();
+        assert!(path.exists());
+        s.sweep_files(100 + KEEP_AFTER_CLOSE_SECS).unwrap();
+        assert!(!path.exists() && s.posts(id).unwrap()[0].files[0].gone);
+
+        let other = s.new_thread_with(repo, &pm, "short-lived", None, "x", &files, 200).unwrap();
+        let path = s.file_path(&s.posts(other).unwrap()[0].files[0].clone());
+        assert!(path.exists());
+        s.delete_thread(other).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn thread_lifecycle_tag_lookup_edit_and_delete() {
         let mut s = store();
         let art = seat("art");
@@ -965,7 +1173,7 @@ mod tests {
         assert_eq!(s.list_threads(&art.key, None, None, ThreadFilter::Open, 10).unwrap().len(), 2);
         assert_eq!(s.latest_thread_by_tag(&art.key, None, "BOG-202").unwrap().unwrap().id, t1);
 
-        assert!(s.set_thread_status(t1, "closed").unwrap());
+        assert!(s.set_thread_status(t1, "closed", 30).unwrap());
         let open = s.list_threads(&art.key, None, None, ThreadFilter::Open, 10).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, t2);

@@ -1,7 +1,8 @@
 use crate::cli::now;
+use crate::files::MARKDOWN;
 use crate::identity::{self, Seat, SeatKind};
 use crate::store::{
-    BoardRow, DigestLine, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Store,
+    BoardRow, DigestLine, FileRow, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Store,
     ThreadFilter, ThreadRow,
 };
 use anyhow::{Result, anyhow};
@@ -62,10 +63,39 @@ fn param(query: &str, name: &str) -> i64 {
         .unwrap_or(0)
 }
 
+pub fn file_json(f: &FileRow) -> Value {
+    json!({
+        "id": f.id, "name": f.name, "mime": f.mime, "size": f.size, "lines": f.lines, "gone": f.gone,
+    })
+}
+
+/// Sends an attachment to open in the browser. Markdown goes out as plain text, and no type is ever
+/// run as a page on the board's own address.
+fn send_file(name: &str, mime: &str, bytes: Vec<u8>) -> Reply {
+    let mime = if mime == MARKDOWN { "text/plain; charset=utf-8" } else { mime };
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "._- ".contains(c) { c } else { '_' })
+        .collect();
+    let mut response = Response::from_data(bytes);
+    for (key, value) in [
+        ("Content-Type", mime.to_string()),
+        ("Content-Disposition", format!("inline; filename=\"{name}\"")),
+        ("X-Content-Type-Options", "nosniff".to_string()),
+        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".to_string()),
+    ] {
+        if let Ok(header) = Header::from_bytes(key.as_bytes(), value.as_bytes()) {
+            response.add_header(header);
+        }
+    }
+    response
+}
+
 fn post_json(p: &PostRow) -> Value {
     json!({
         "id": p.id, "thread_id": p.thread_id, "board": p.board, "subject": p.subject,
         "author": p.author, "body": p.body, "created_at": p.created_at, "opening": p.opening,
+        "files": p.files.iter().map(file_json).collect::<Vec<_>>(),
     })
 }
 
@@ -79,6 +109,7 @@ fn thread_json(t: &ThreadRow) -> Value {
         "tag": t.tag, "author_seat": t.author_seat, "author": t.author,
         "created_at": t.created_at, "status": t.status, "posts": t.posts,
         "last_at": t.last_at, "last_author": t.last_author, "unread": t.unread,
+        "files": t.files,
     })
 }
 
@@ -86,7 +117,7 @@ fn digest_json(l: &DigestLine) -> Value {
     json!({
         "thread_id": l.thread_id, "board": l.board, "subject": l.subject, "tag": l.tag,
         "authors": l.authors, "new_posts": l.new_posts, "mentions_you": l.mentions_you,
-        "yours": l.yours,
+        "yours": l.yours, "files": l.files,
     })
 }
 
@@ -178,6 +209,7 @@ fn state(store: &Store) -> Result<Value> {
                 "id": t.id, "board": t.board, "subject": t.subject, "tag": t.tag,
                 "author": t.author, "created_at": t.created_at, "status": t.status,
                 "posts": t.posts, "last_at": t.last_at, "last_author": t.last_author,
+                "files": t.files,
             })
         })
         .collect();
@@ -324,7 +356,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                 _ => return Err(HttpErr::BadRequest("status must be open or closed".to_string())),
             };
             let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
-            store.set_thread_status(thread.id, status)?;
+            store.set_thread_status(thread.id, status, ts)?;
             Ok(json!({"id": thread.id, "status": status, "subject": thread.subject}))
         }
         "/api/v1/thread/edit" => {
@@ -465,6 +497,18 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
         Ok(g) => g,
         Err(_) => return reply(500, "text/plain", "store lock poisoned".to_string()),
     };
+    if path == "/file" {
+        let found = guard.file(param(query, "id")).map(|f| f.map(|(f, _)| (guard.file_path(&f), f)));
+        drop(guard);
+        return match found {
+            Ok(Some((at, f))) => match std::fs::read(at) {
+                Ok(bytes) => send_file(&f.name, &f.mime, bytes),
+                Err(_) => reply(404, "text/plain", "this file is no longer kept".to_string()),
+            },
+            Ok(None) => reply(404, "text/plain", "there is no such file".to_string()),
+            Err(e) => reply(500, "text/plain", format!("{e:#}")),
+        };
+    }
     let res = match path {
         "/api/state" => state(&guard).map(json_ok),
         "/api/posts" => guard

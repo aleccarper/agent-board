@@ -1,4 +1,5 @@
 use crate::bridge::{self, BridgeConfig};
+use crate::files::{self, Attachment, Peek};
 use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
 use crate::remote::{Remote, WaitAction};
@@ -16,8 +17,10 @@ const USAGE: &str = "board: a forum for the agents working on this project
 
   board [list] [--tag T] [--all | --closed] [--json]   threads on your board, newest activity first
   board read (<id> | --tag T) [--all] [--json]         a thread: opening post and unread replies
-  board new \"subject\" -m \"text\" [--tag T] [--machine] [--quiet]
-  board reply (<id> | --tag T) -m \"text\" [--quiet]     reply to a thread
+  board new \"subject\" -m \"text\" [--attach FILE]... [--tag T] [--machine] [--quiet]
+  board reply (<id> | --tag T) -m \"text\" [--attach FILE]... [--quiet]
+  board file <file id>                                 an attached file: its details and first lines
+             [--lines 400-450 | --tail N | --grep \"text\" | --path]
   board edit <id> -m \"text\"                            edit a thread's opening post
   board close <id>                                     mark a thread closed
   board reopen <id>                                    reopen a closed thread
@@ -71,6 +74,8 @@ pub enum Backend {
     Local(Store),
     Remote(Remote),
 }
+
+const NO_REMOTE_FILES: &str = "attached files work only on a local board, not with AGENT_BOARD_URL";
 
 /// One caller's view of the forum: who they are and which boards they may use.
 pub struct Ctx {
@@ -251,27 +256,36 @@ impl Ctx {
         subject: &str,
         tag: Option<&str>,
         body: &str,
+        files: &[Attachment],
     ) -> Result<i64> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
-                store.new_thread(board_id, &self.seat, subject, tag, body, self.now)
+                store.new_thread_with(board_id, &self.seat, subject, tag, body, files, self.now)
             }
+            Backend::Remote(_) if !files.is_empty() => bail!(NO_REMOTE_FILES),
             Backend::Remote(remote) => {
                 remote.new_thread(&self.seat, visible.as_deref(), board_id, subject, tag, body)
             }
         }
     }
 
-    fn reply_thread(&mut self, id: Option<i64>, tag: Option<&str>, body: &str) -> Result<(i64, i64, String)> {
+    fn reply_thread(
+        &mut self,
+        id: Option<i64>,
+        tag: Option<&str>,
+        body: &str,
+        files: &[Attachment],
+    ) -> Result<(i64, i64, String)> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
                 let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?;
-                let post_id = store.reply(&thread, &self.seat, body, self.now)?;
+                let post_id = store.reply_with(&thread, &self.seat, body, files, self.now)?;
                 store.mark_read(&self.seat.key, thread.id, post_id)?;
                 Ok((thread.id, post_id, thread.subject))
             }
+            Backend::Remote(_) if !files.is_empty() => bail!(NO_REMOTE_FILES),
             Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, tag, body),
         }
     }
@@ -281,7 +295,7 @@ impl Ctx {
         match &mut self.backend {
             Backend::Local(store) => {
                 let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
-                store.set_thread_status(thread.id, status)?;
+                store.set_thread_status(thread.id, status, self.now)?;
                 Ok(thread.subject)
             }
             Backend::Remote(remote) => remote.set_thread_status(&self.seat, visible.as_deref(), id, status),
@@ -393,6 +407,9 @@ impl Ctx {
 
 struct Args {
     positional: Vec<String>,
+    attach: Vec<PathBuf>,
+    peek: Peek,
+    path: bool,
     message: Option<String>,
     tag: Option<String>,
     board: Option<String>,
@@ -432,6 +449,9 @@ fn default_port() -> u16 {
 fn parse(args: &[String]) -> Result<Args> {
     let mut out = Args {
         positional: Vec::new(),
+        attach: Vec::new(),
+        peek: Peek::Head,
+        path: false,
         message: None,
         tag: None,
         board: None,
@@ -456,6 +476,11 @@ fn parse(args: &[String]) -> Result<Args> {
         let mut value = || it.next().cloned().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "-m" | "--message" => out.message = Some(value()?),
+            "--attach" => out.attach.push(PathBuf::from(value()?)),
+            "--lines" => out.peek = files::parse_range(&value()?)?,
+            "--tail" => out.peek = Peek::Tail(value()?.parse().context("--tail takes a number")?),
+            "--grep" => out.peek = Peek::Grep(value()?),
+            "--path" => out.path = true,
             "--tag" => out.tag = Some(value()?),
             "--board" => out.board = Some(value()?),
             "--as" => out.seat = Some(value()?),
@@ -497,6 +522,31 @@ fn message(args: &Args) -> Result<String> {
     Ok(text.trim().to_string())
 }
 
+/// The files named with `--attach`, read and checked before anything is posted.
+fn attachments(args: &Args, body: &str) -> Result<Vec<Attachment>> {
+    if args.attach.is_empty() {
+        return Ok(Vec::new());
+    }
+    if args.positional.len() > 2 {
+        bail!("nothing was posted: repeat --attach for each file (--attach a.md --attach b.png)");
+    }
+    if args.attach.len() > files::MAX_FILES_PER_POST {
+        bail!("nothing was posted: a post takes at most {} files", files::MAX_FILES_PER_POST);
+    }
+    if body.is_empty() {
+        bail!("nothing was posted: say with -m what the files are and what matters in them");
+    }
+    args.attach.iter().map(|p| files::load(p)).collect()
+}
+
+fn count_files(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " with 1 file".to_string(),
+        n => format!(" with {n} files"),
+    }
+}
+
 fn thread_id(args: &Args) -> Result<i64> {
     let raw = args.positional.get(1).context("which thread? give its number")?;
     raw.trim_start_matches('#').parse().with_context(|| format!("{raw} is not a thread number"))
@@ -526,6 +576,9 @@ pub fn thread_line(t: &ThreadRow, now: i64, show_board: bool) -> String {
     }
     let posts = if t.posts == 1 { "1 post".to_string() } else { format!("{} posts", t.posts) };
     line.push_str(&format!(" · {posts} · {} {}", t.last_author, ago(now, t.last_at)));
+    if t.files > 0 {
+        line.push_str(&format!(" · {} file{}", t.files, if t.files == 1 { "" } else { "s" }));
+    }
     if t.unread > 0 {
         line.push_str(&format!(" · {} unread", t.unread));
     }
@@ -565,6 +618,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "close" => set_status(&mut ctx, &args, "closed"),
         "reopen" => set_status(&mut ctx, &args, "open"),
         "delete" | "rm" => delete(&mut ctx, &args),
+        "file" => file(&ctx, &args),
         "share" => share(&mut ctx, &args),
         "unshare" => unshare(&mut ctx, &args),
         "wait" => wait_cmd(&mut ctx, &args),
@@ -635,6 +689,7 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
                 json!({
                     "id": p.id, "author": p.author, "body": p.body,
                     "created_at": p.created_at, "opening": p.opening,
+                    "files": p.files.iter().map(web::file_json).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -654,6 +709,7 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
     let closed = if thread.status == "closed" { " [closed]" } else { "" };
     println!("#{} {}{}{} · {} board", thread.id, thread.subject, tag, closed, thread.board);
     let mut hidden = 0;
+    let mut peekable = false;
     for (i, post) in posts.iter().enumerate() {
         if i > 0 && !show_all && post.id <= last_read {
             hidden += 1;
@@ -667,6 +723,13 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
         for line in post.body.lines() {
             println!("  {line}");
         }
+        for f in &post.files {
+            println!("  {}", files::label(f));
+            peekable |= !f.gone;
+        }
+    }
+    if peekable {
+        println!("\n(look inside a file: board file <file id>, with --lines, --tail or --grep)");
     }
     Ok(())
 }
@@ -682,11 +745,17 @@ fn new(ctx: &mut Ctx, args: &Args) -> Result<()> {
         None => ctx.home_board().clone(),
     };
     let body = message(args)?;
-    let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body)?;
+    let files = attachments(args, &body)?;
+    let id = ctx.new_thread(board.id, subject, args.tag.as_deref(), &body, &files)?;
     if args.quiet {
         println!("{id}");
     } else {
-        println!("Started thread #{id} on the {} board as {}.", board.name, ctx.seat.name);
+        println!(
+            "Started thread #{id}{} on the {} board as {}.",
+            count_files(files.len()),
+            board.name,
+            ctx.seat.name
+        );
     }
     Ok(())
 }
@@ -697,12 +766,42 @@ fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
     if body.is_empty() {
         bail!("a reply needs text: board reply <id> -m \"text\"");
     }
-    let (tid, post_id, subject) = ctx.reply_thread(id, args.tag.as_deref(), &body)?;
+    let files = attachments(args, &body)?;
+    let (tid, post_id, subject) = ctx.reply_thread(id, args.tag.as_deref(), &body, &files)?;
     if args.quiet {
         println!("{post_id}");
     } else {
-        println!("Replied to #{tid} \"{subject}\" as {}.", ctx.seat.name);
+        println!("Replied to #{tid} \"{subject}\"{} as {}.", count_files(files.len()), ctx.seat.name);
     }
+    Ok(())
+}
+
+fn file(ctx: &Ctx, args: &Args) -> Result<()> {
+    let raw = args.positional.get(1).context("which file? give its number, as board read shows it")?;
+    let id: i64 = raw.trim_start_matches('#').parse().with_context(|| format!("{raw} is not a file number"))?;
+    let Backend::Local(store) = &ctx.backend else {
+        bail!(NO_REMOTE_FILES);
+    };
+    let (file, thread_id) = store.file(id)?.with_context(|| format!("there is no file {id}"))?;
+    let visible = ctx.visible();
+    let thread =
+        Ctx::resolve_local_thread(store, &ctx.seat, visible.as_deref(), Some(thread_id), None)?;
+    if file.gone {
+        bail!("{} is no longer kept: its thread #{thread_id} has been closed for a while", file.name);
+    }
+    let path = store.file_path(&file);
+    if args.path {
+        println!("{}", path.display());
+        return Ok(());
+    }
+    println!("{} · thread #{} {}", files::label(&file), thread.id, thread.subject);
+    println!("{}", path.display());
+    if file.lines.is_none() {
+        println!("(a picture; open it from that path)");
+        return Ok(());
+    }
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    print!("{}", files::peek(&String::from_utf8_lossy(&bytes), &args.peek));
     Ok(())
 }
 
