@@ -4,6 +4,7 @@ mod files;
 mod hooks;
 mod identity;
 mod remote;
+mod s3;
 mod store;
 mod web;
 

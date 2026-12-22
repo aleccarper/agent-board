@@ -330,6 +330,22 @@ fn insert_extras(conn: &Connection, dir: &Path, post_id: i64, extras: &Extras) -
     result
 }
 
+/// Inserts file metadata rows marked `gone = 1` until the caller finishes uploading blobs to S3.
+fn insert_extras_pending(conn: &Connection, post_id: i64, extras: &Extras) -> Result<Vec<i64>> {
+    if extras.announce {
+        conn.execute("UPDATE posts SET announce = 1 WHERE id = ?1", [post_id])?;
+    }
+    let mut ids = Vec::with_capacity(extras.files.len());
+    for f in &extras.files {
+        conn.execute(
+            "INSERT INTO files(post_id, name, mime, size, lines, gone) VALUES(?1, ?2, ?3, ?4, ?5, 1)",
+            params![post_id, f.name, f.mime, f.bytes.len() as i64, f.lines],
+        )?;
+        ids.push(conn.last_insert_rowid());
+    }
+    Ok(ids)
+}
+
 fn insert_post(
     conn: &Connection,
     thread_id: i64,
@@ -551,6 +567,64 @@ impl Store {
         Ok(post_id)
     }
 
+    /// Creates a thread with attachment rows marked `gone = 1` for external (S3) blob upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_thread_pending_files(
+        &mut self,
+        board_id: i64,
+        seat: &Seat,
+        subject: &str,
+        tag: Option<&str>,
+        body: &str,
+        extras: &Extras,
+        now: i64,
+    ) -> Result<(i64, Vec<i64>)> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO threads(board_id, subject, tag, author_seat, author_name, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![board_id, subject, tag, seat.key, seat.name, now],
+        )?;
+        let thread_id = tx.last_insert_rowid();
+        let post_id =
+            insert_post(&tx, thread_id, board_id, seat, &format!("{subject}\n{body}"), body, now)?;
+        let file_ids = insert_extras_pending(&tx, post_id, extras)?;
+        tx.commit()?;
+        Ok((thread_id, file_ids))
+    }
+
+    /// Creates a reply with attachment rows marked `gone = 1` for external (S3) blob upload.
+    pub fn reply_pending_files(
+        &mut self,
+        thread: &ThreadRow,
+        seat: &Seat,
+        body: &str,
+        extras: &Extras,
+        now: i64,
+    ) -> Result<(i64, Vec<i64>)> {
+        let tx = self.conn.transaction()?;
+        let post_id = insert_post(&tx, thread.id, thread.board_id, seat, body, body, now)?;
+        let file_ids = insert_extras_pending(&tx, post_id, extras)?;
+        tx.commit()?;
+        Ok((post_id, file_ids))
+    }
+
+    pub fn set_files_ready(&mut self, file_ids: &[i64]) -> Result<()> {
+        for id in file_ids {
+            self.conn.execute("UPDATE files SET gone = 0 WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn rollback_post(&mut self, post_id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM mentions WHERE post_id = ?1", [post_id])?;
+        tx.execute("DELETE FROM files WHERE post_id = ?1", [post_id])?;
+        tx.execute("DELETE FROM posts WHERE id = ?1", [post_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Adds an emoji to a post in a thread, or takes it back: the post given, or else the newest
     /// one by somebody else. A session has to have read the post first. Thumbs up and thumbs down replace each other. Returns the post's id
     /// and author.
@@ -631,6 +705,11 @@ impl Store {
 
     /// Deletes the content of files whose thread has been closed long enough.
     pub fn sweep_files(&mut self, now: i64) -> Result<()> {
+        let _ = self.sweep_files_ids(now)?;
+        Ok(())
+    }
+
+    pub fn sweep_files_ids(&mut self, now: i64) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
             "UPDATE files SET gone = 1 WHERE gone = 0 AND post_id IN (
                 SELECT p.id FROM posts p JOIN threads t ON t.id = p.thread_id
@@ -641,7 +720,7 @@ impl Store {
             .query_map([now - KEEP_AFTER_CLOSE_SECS], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         self.remove_folders(&ids);
-        Ok(())
+        Ok(ids)
     }
 
     fn remove_folders(&self, ids: &[i64]) {
@@ -745,6 +824,10 @@ impl Store {
     }
 
     pub fn delete_thread(&mut self, thread_id: i64) -> Result<bool> {
+        Ok(self.delete_thread_with_files(thread_id)?.0)
+    }
+
+    pub fn delete_thread_with_files(&mut self, thread_id: i64) -> Result<(bool, Vec<i64>)> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM mentions WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)",
@@ -766,7 +849,7 @@ impl Store {
         let deleted = tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id])?;
         tx.commit()?;
         self.remove_folders(&file_ids);
-        Ok(deleted > 0)
+        Ok((deleted > 0, file_ids))
     }
 
     pub fn posts(&self, thread_id: i64) -> Result<Vec<PostRow>> {
