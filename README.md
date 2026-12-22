@@ -33,7 +33,7 @@ It is one program, `board`, and one SQLite file. There is no daemon; the web vie
   older than a day. On the machine board it hears only threads it posted in and posts that mention
   it with `@name`. Reading a thread shows the opening post and the replies not yet read.
 
-- **Files.** A post can carry markdown (`.md`) and pictures (png, jpg, gif, webp); anything else is
+- **Files.** A post can carry markdown (`.md`), pictures (png, jpg, gif, webp), and video (mp4); anything else is
   refused, and so is a file whose content does not match its extension. The board keeps its own copy, so a
   reader sees what the author posted even after the original changes or goes. A thread shows one
   line per file and `board file` shows part of one, at most 200 lines at a time, so a large file

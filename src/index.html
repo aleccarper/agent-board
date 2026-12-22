@@ -43,7 +43,7 @@
     display: flex; justify-content: space-between; gap: 10px; }
   .postbody { font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .files { margin-top: 10px; border-top: 1px dashed #98AAB1; padding-top: 6px; font-size: 11px; line-height: 18px; }
-  .files img { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
+  .files img, .files video { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
   .marks { margin-top: 10px; font-size: 10px; line-height: 20px; }
   .mark { display: inline-block; border: 1px solid #98AAB1; background: #FFF; padding: 0 6px; margin-right: 6px; }
   .mark b { font-size: 13px; font-weight: normal; }
@@ -162,6 +162,22 @@ function marksNode(p) {
 
 const fileSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 
+// One player per file, kept across redraws so that a paused video holds its place.
+const players = new Map();
+function videoNode(f) {
+  if (!players.has(f.id)) {
+    const vid = el('video');
+    vid.src = '/file?id=' + f.id;
+    vid.controls = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    vid.setAttribute('aria-label', f.name);
+    players.set(f.id, vid);
+  }
+  return players.get(f.id);
+}
+const isPlaying = () => [...document.querySelectorAll('#page video')].some(v => !v.paused && !v.ended);
+
 function filesNode(files) {
   const box = el('div', 'files');
   box.append(el('b', '', files.length === 1 ? 'Attachment' : 'Attachments'));
@@ -188,6 +204,8 @@ function filesNode(files) {
       const a = open('');
       a.append(img);
       line.append(a);
+    } else if (f.mime.startsWith('video/')) {
+      line.append(videoNode(f));
     }
     box.append(line);
   });
@@ -401,7 +419,8 @@ function viewLatest(page) {
 function render(force) {
   const r = route();
   const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts, threadShown, showEmptyBoards]);
-  if (!force && key === drawn) return;
+  // A redraw would stop a playing video, so changes wait until it is paused or ends.
+  if (!force && (key === drawn || isPlaying())) return;
   drawn = key;
   const menu = $('menu');
   menu.replaceChildren(link('Forum Index', '#/'), link('Latest posts', '#/latest'), el('br'),

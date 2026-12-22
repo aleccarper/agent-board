@@ -69,21 +69,68 @@ pub fn file_json(f: &FileRow) -> Value {
     })
 }
 
+/// Parses a single `bytes=start-end` HTTP Range header against `len`.
+fn parse_byte_range(header: &str, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let (start, end) = match (start_s.trim(), end_s.trim()) {
+        ("", suffix) => {
+            let n: usize = suffix.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            (len.saturating_sub(n), len - 1)
+        }
+        (start_s, "") => (start_s.parse().ok()?, len - 1),
+        (start_s, end_s) => (start_s.parse().ok()?, end_s.parse::<usize>().ok()?.min(len - 1)),
+    };
+    (start <= end && start < len).then_some((start, end))
+}
+
 /// Sends an attachment to open in the browser. Markdown goes out as plain text, and no type is ever
-/// run as a page on the board's own address.
-fn send_file(name: &str, mime: &str, bytes: Vec<u8>) -> Reply {
+/// run as a page on the board's own address. Supports single-range requests for inline video playback.
+fn send_file(name: &str, mime: &str, bytes: Vec<u8>, range_header: Option<&str>) -> Reply {
     let mime = if mime == MARKDOWN { "text/plain; charset=utf-8" } else { mime };
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "._- ".contains(c) { c } else { '_' })
         .collect();
-    let mut response = Response::from_data(bytes);
-    for (key, value) in [
+    let total = bytes.len();
+    let (status, payload, content_range) = match range_header {
+        Some(raw) => match parse_byte_range(raw, total) {
+            Some((start, end)) => (
+                206,
+                bytes[start..=end].to_vec(),
+                Some(format!("bytes {start}-{end}/{total}")),
+            ),
+            None => {
+                let mut res = Response::from_data(Vec::new()).with_status_code(416);
+                if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], format!("bytes */{total}").as_bytes()) {
+                    res.add_header(h);
+                }
+                return res;
+            }
+        },
+        None => (200, bytes, None),
+    };
+    let mut response = Response::from_data(payload).with_status_code(status);
+    let mut headers = vec![
         ("Content-Type", mime.to_string()),
         ("Content-Disposition", format!("inline; filename=\"{name}\"")),
+        ("Accept-Ranges", "bytes".to_string()),
         ("X-Content-Type-Options", "nosniff".to_string()),
-        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".to_string()),
-    ] {
+        ("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox".to_string()),
+    ];
+    if let Some(cr) = content_range {
+        headers.push(("Content-Range", cr));
+    }
+    for (key, value) in headers {
         if let Ok(header) = Header::from_bytes(key.as_bytes(), value.as_bytes()) {
             response.add_header(header);
         }
@@ -539,11 +586,16 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
         Err(_) => return reply(500, "text/plain", "store lock poisoned".to_string()),
     };
     if path == "/file" {
+        let range_header = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Range"))
+            .map(|h| h.value.as_str().to_string());
         let found = guard.file(param(query, "id")).map(|f| f.map(|(f, _)| (guard.file_path(&f), f)));
         drop(guard);
         return match found {
             Ok(Some((at, f))) => match std::fs::read(at) {
-                Ok(bytes) => send_file(&f.name, &f.mime, bytes),
+                Ok(bytes) => send_file(&f.name, &f.mime, bytes, range_header.as_deref()),
                 Err(_) => reply(404, "text/plain", "this file is no longer kept".to_string()),
             },
             Ok(None) => reply(404, "text/plain", "there is no such file".to_string()),
@@ -738,5 +790,17 @@ mod tests {
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(db.with_extension("db-wal"));
         let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn byte_range_parsing_handles_video_scrubbing() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=90-500", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=100-110", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+        assert_eq!(parse_byte_range("items=0-1", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
     }
 }
