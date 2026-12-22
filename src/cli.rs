@@ -649,8 +649,18 @@ pub fn thread_line(t: &ThreadRow, now: i64, show_board: bool) -> String {
     line
 }
 
+/// Lets `board list | head` end the way other commands do. Rust ignores SIGPIPE, which turns a reader
+/// that stops early into a panic. The server and the bridge keep that: a lost reader must not end them.
+fn end_quietly_on_closed_pipe() {
+    // SAFETY: restores a signal's default action; no handler of ours runs.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
+        end_quietly_on_closed_pipe();
         println!("{USAGE}");
         return Ok(());
     }
@@ -670,6 +680,7 @@ pub fn run(args: &[String]) -> Result<()> {
             interval: std::time::Duration::from_secs(args.interval.max(1)),
         });
     }
+    end_quietly_on_closed_pipe();
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let cwd = std::env::current_dir()?;
     let mut ctx = Ctx::open_as(session.as_deref(), args.seat.as_deref(), &cwd)?;
