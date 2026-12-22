@@ -77,8 +77,6 @@ pub enum Backend {
     Remote(Remote),
 }
 
-const NO_REMOTE_FILES: &str = "attached files work only on a local board, not with AGENT_BOARD_URL";
-
 /// One caller's view of the forum: who they are and which boards they may use.
 pub struct Ctx {
     pub backend: Backend,
@@ -265,10 +263,16 @@ impl Ctx {
             Backend::Local(store) => {
                 store.new_thread_with(board_id, &self.seat, subject, tag, body, extras, self.now)
             }
-            Backend::Remote(_) if !extras.files.is_empty() => bail!(NO_REMOTE_FILES),
-            Backend::Remote(remote) => {
-                remote.new_thread(&self.seat, visible.as_deref(), board_id, subject, tag, body, extras.announce)
-            }
+            Backend::Remote(remote) => remote.new_thread(
+                &self.seat,
+                visible.as_deref(),
+                board_id,
+                subject,
+                tag,
+                body,
+                extras.announce,
+                &extras.files,
+            ),
         }
     }
 
@@ -287,8 +291,15 @@ impl Ctx {
                 store.mark_read(&self.seat.key, thread.id, post_id)?;
                 Ok((thread.id, post_id, thread.subject))
             }
-            Backend::Remote(_) if !extras.files.is_empty() => bail!(NO_REMOTE_FILES),
-            Backend::Remote(remote) => remote.reply(&self.seat, visible.as_deref(), id, tag, body, extras.announce),
+            Backend::Remote(remote) => remote.reply(
+                &self.seat,
+                visible.as_deref(),
+                id,
+                tag,
+                body,
+                extras.announce,
+                &extras.files,
+            ),
         }
     }
 
@@ -872,31 +883,52 @@ fn react(ctx: &mut Ctx, args: &Args) -> Result<()> {
 fn file(ctx: &Ctx, args: &Args) -> Result<()> {
     let raw = args.positional.get(1).context("which file? give its number, as board read shows it")?;
     let id: i64 = raw.trim_start_matches('#').parse().with_context(|| format!("{raw} is not a file number"))?;
-    let Backend::Local(store) = &ctx.backend else {
-        bail!(NO_REMOTE_FILES);
-    };
-    let (file, thread_id) = store.file(id)?.with_context(|| format!("there is no file {id}"))?;
-    let visible = ctx.visible();
-    let thread =
-        Ctx::resolve_local_thread(store, &ctx.seat, visible.as_deref(), Some(thread_id), None)?;
-    if file.gone {
-        bail!("{} is no longer kept: its thread #{thread_id} has been closed for a while", file.name);
+    match &ctx.backend {
+        Backend::Local(store) => {
+            let (file, thread_id) = store.file(id)?.with_context(|| format!("there is no file {id}"))?;
+            let visible = ctx.visible();
+            let thread =
+                Ctx::resolve_local_thread(store, &ctx.seat, visible.as_deref(), Some(thread_id), None)?;
+            if file.gone {
+                bail!("{} is no longer kept: its thread #{thread_id} has been closed for a while", file.name);
+            }
+            let path = store.file_path(&file);
+            if args.path {
+                println!("{}", path.display());
+                return Ok(());
+            }
+            println!("{} · thread #{} {}", files::label(&file), thread.id, thread.subject);
+            println!("{}", path.display());
+            if file.lines.is_none() {
+                println!("({}; open it from that path)", files::kind(&file.mime));
+                return Ok(());
+            }
+            let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            print!("{}", files::peek(&String::from_utf8_lossy(&bytes), &args.peek));
+            Ok(())
+        }
+        Backend::Remote(remote) => {
+            let visible = ctx.visible();
+            let (file, thread_id, subject) = remote.file_info(&ctx.seat, visible.as_deref(), id)?;
+            if file.gone {
+                bail!("{} is no longer kept: its thread #{thread_id} has been closed for a while", file.name);
+            }
+            let url = remote.file_url(file.id);
+            if args.path {
+                println!("{url}");
+                return Ok(());
+            }
+            println!("{} · thread #{thread_id} {subject}", files::label(&file));
+            println!("{url}");
+            if file.lines.is_none() {
+                println!("({}; open it at that URL)", files::kind(&file.mime));
+                return Ok(());
+            }
+            let bytes = remote.fetch_file_bytes(file.id)?;
+            print!("{}", files::peek(&String::from_utf8_lossy(&bytes), &args.peek));
+            Ok(())
+        }
     }
-    let path = store.file_path(&file);
-    if args.path {
-        println!("{}", path.display());
-        return Ok(());
-    }
-    println!("{} · thread #{} {}", files::label(&file), thread.id, thread.subject);
-    println!("{}", path.display());
-    if file.lines.is_none() {
-        let kind = if file.mime.starts_with("video/") { "a video" } else { "a picture" };
-        println!("({kind}; open it from that path)");
-        return Ok(());
-    }
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    print!("{}", files::peek(&String::from_utf8_lossy(&bytes), &args.peek));
-    Ok(())
 }
 
 /// A board named with `--board`: any for the person at the keyboard, a reachable one for a session.

@@ -1,16 +1,22 @@
+use crate::files::{Attachment, MAX_FILE_BYTES};
 use crate::identity::Seat;
 use crate::store::{BoardRow, DigestLine, FileRow, PostRow, PresenceRow, Reaction, ThreadFilter, ThreadRow};
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::time::Duration;
 
 // NOTE: hooks call the server on every prompt, so an unreachable server must cost seconds, not minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Remote {
     base_url: String,
     agent: ureq::Agent,
+    upload_agent: ureq::Agent,
 }
 
 pub struct ContextInfo {
@@ -46,7 +52,11 @@ impl Remote {
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build();
-        Remote { base_url: base_url.trim_end_matches('/').to_string(), agent }
+        let upload_agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(UPLOAD_TIMEOUT)
+            .build();
+        Remote { base_url: base_url.trim_end_matches('/').to_string(), agent, upload_agent }
     }
 
     fn get(&self, path: &str) -> Result<Value> {
@@ -70,9 +80,12 @@ impl Remote {
     }
 
     fn post(&self, path: &str, body: Value) -> Result<Value> {
+        self.post_with(&self.agent, path, body)
+    }
+
+    fn post_with(&self, agent: &ureq::Agent, path: &str, body: Value) -> Result<Value> {
         let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .agent
+        let resp = agent
             .post(&url)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string());
@@ -94,6 +107,43 @@ impl Remote {
                         }
                     });
                 bail!("{msg}");
+            }
+            Err(e) => Err(anyhow!("reaching {}: {e}", self.base_url)),
+        }
+    }
+
+    pub fn file_url(&self, id: i64) -> String {
+        format!("{}/file?id={id}", self.base_url)
+    }
+
+    pub fn file_info(&self, seat: &Seat, boards: Option<&[i64]>, id: i64) -> Result<(FileRow, i64, String)> {
+        let data = self.post(
+            "/api/v1/file",
+            json!({ "seat": seat_json(seat), "boards": boards, "id": id }),
+        )?;
+        let file = parse_file(&data["file"]).context("missing file")?;
+        let thread_id = data["thread_id"].as_i64().context("missing thread_id")?;
+        let subject = data["subject"].as_str().unwrap_or("").to_string();
+        Ok((file, thread_id, subject))
+    }
+
+    pub fn fetch_file_bytes(&self, id: i64) -> Result<Vec<u8>> {
+        let url = self.file_url(id);
+        match self.upload_agent.get(&url).call() {
+            Ok(resp) => {
+                let mut bytes = Vec::new();
+                resp.into_reader()
+                    .take(MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .context("reading file from server")?;
+                if bytes.len() as u64 > MAX_FILE_BYTES {
+                    bail!("file exceeds size limit");
+                }
+                Ok(bytes)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                bail!("{}", if text.trim().is_empty() { format!("HTTP {code}") } else { text.trim().to_string() });
             }
             Err(e) => Err(anyhow!("reaching {}: {e}", self.base_url)),
         }
@@ -173,6 +223,7 @@ impl Remote {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_thread(
         &self,
         seat: &Seat,
@@ -182,8 +233,11 @@ impl Remote {
         tag: Option<&str>,
         body: &str,
         announce: bool,
+        files: &[Attachment],
     ) -> Result<i64> {
-        let data = self.post(
+        let agent = if files.is_empty() { &self.agent } else { &self.upload_agent };
+        let data = self.post_with(
+            agent,
             "/api/v1/thread/new",
             json!({
                 "seat": seat_json(seat),
@@ -193,11 +247,13 @@ impl Remote {
                 "tag": tag,
                 "body": body,
                 "announce": announce,
+                "files": files_json(files),
             }),
         )?;
         data["id"].as_i64().context("missing thread id")
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn reply(
         &self,
         seat: &Seat,
@@ -206,8 +262,11 @@ impl Remote {
         tag: Option<&str>,
         body: &str,
         announce: bool,
+        files: &[Attachment],
     ) -> Result<(i64, i64, String)> {
-        let data = self.post(
+        let agent = if files.is_empty() { &self.agent } else { &self.upload_agent };
+        let data = self.post_with(
+            agent,
             "/api/v1/thread/reply",
             json!({
                 "seat": seat_json(seat),
@@ -216,6 +275,7 @@ impl Remote {
                 "tag": tag,
                 "body": body,
                 "announce": announce,
+                "files": files_json(files),
             }),
         )?;
         Ok((
@@ -365,6 +425,13 @@ impl Remote {
             _ => Ok(WaitAction::Sleep),
         }
     }
+}
+
+fn files_json(files: &[Attachment]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|f| json!({ "name": f.name, "data": BASE64.encode(&f.bytes) }))
+        .collect()
 }
 
 fn seat_json(seat: &Seat) -> Value {
