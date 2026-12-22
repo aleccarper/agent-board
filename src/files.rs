@@ -45,12 +45,28 @@ pub fn load(path: &Path) -> Result<Attachment> {
         );
     }
     let name = clean_name(path);
-    let Some(mime) = allowed_type(&name) else {
-        bail!("cannot attach {shown}: {ALLOWED}; save the useful part as a .md file, or take a picture of it");
-    };
     let bytes = std::fs::read(&real).with_context(|| format!("cannot attach {shown}"))?;
+    from_bytes(&name, bytes).with_context(|| format!("cannot attach {shown}"))
+}
+
+/// Validates an attachment from in-memory bytes using the same type, size, and magic-byte rules as `load`.
+pub fn from_bytes(raw_name: &str, bytes: Vec<u8>) -> Result<Attachment> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        bail!(
+            "it is {} and the limit is {}; give its path in the post instead",
+            human_size(bytes.len() as i64),
+            human_size(MAX_FILE_BYTES as i64)
+        );
+    }
+    let name = clean_name(Path::new(raw_name));
+    if name.is_empty() {
+        bail!("missing file name");
+    }
+    let Some(mime) = allowed_type(&name) else {
+        bail!("{ALLOWED}; save the useful part as a .md file, or take a picture of it");
+    };
     if !matches_type(&bytes, mime) {
-        bail!("cannot attach {shown}: its content is not what its name says; {ALLOWED}");
+        bail!("its content is not what its name says; {ALLOWED}");
     }
     let lines = (mime == MARKDOWN).then(|| String::from_utf8_lossy(&bytes).lines().count() as i64);
     Ok(Attachment { name, mime, lines, bytes })
@@ -87,6 +103,10 @@ fn matches_type(bytes: &[u8], mime: &str) -> bool {
         "video/mp4" => bytes.get(4..8) == Some(b"ftyp"),
         _ => false,
     }
+}
+
+pub fn kind(mime: &str) -> &'static str {
+    if mime.starts_with("video/") { "a video" } else { "a picture" }
 }
 
 pub fn human_size(bytes: i64) -> String {

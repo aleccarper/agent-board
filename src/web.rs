@@ -1,11 +1,14 @@
 use crate::cli::{self, now};
-use crate::files::MARKDOWN;
+use crate::files::{self, Attachment, MARKDOWN, MAX_FILES_PER_POST};
 use crate::identity::{self, Seat, SeatKind};
+use crate::s3::S3;
 use crate::store::{
     BoardRow, DigestLine, Extras, FileRow, MACHINE_KEY, MACHINE_NAME, PRESENCE_TTL_SECS, PostRow, Reaction, Store,
     ThreadFilter, ThreadRow,
 };
 use anyhow::{Result, anyhow};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
@@ -16,6 +19,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const PAGE: &str = include_str!("index.html");
 const WORKER_THREADS: usize = 8;
 const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES: u64 = 36 * 1024 * 1024;
 
 type Reply = Response<Cursor<Vec<u8>>>;
 
@@ -290,14 +294,14 @@ fn state(store: &Store) -> Result<Value> {
     Ok(json!({"boards": boards, "threads": threads, "live": live, "now": ts}))
 }
 
-fn read_json_body(request: &mut Request) -> Result<Value, HttpErr> {
+fn read_json_body(request: &mut Request, limit: u64) -> Result<Value, HttpErr> {
     let mut buf = String::new();
     request
         .as_reader()
-        .take(MAX_BODY_BYTES + 1)
+        .take(limit + 1)
         .read_to_string(&mut buf)
         .map_err(|e| HttpErr::BadRequest(format!("reading body: {e}")))?;
-    if buf.len() as u64 > MAX_BODY_BYTES {
+    if buf.len() as u64 > limit {
         return Err(HttpErr::BadRequest("request body too large".to_string()));
     }
     serde_json::from_str(&buf).map_err(|e| HttpErr::BadRequest(format!("invalid JSON: {e}")))
@@ -325,12 +329,165 @@ fn resolve_target_thread(
     Ok(thread)
 }
 
-fn extras(body: &Value) -> Extras {
-    Extras { files: Vec::new(), announce: body["announce"].as_bool() == Some(true) }
+fn parse_attachments(body: &Value, text: &str) -> Result<Vec<Attachment>, HttpErr> {
+    let Some(arr) = body["files"].as_array() else {
+        return Ok(Vec::new());
+    };
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if arr.len() > MAX_FILES_PER_POST {
+        return Err(HttpErr::BadRequest(format!(
+            "nothing was posted: a post takes at most {MAX_FILES_PER_POST} files"
+        )));
+    }
+    if text.is_empty() {
+        return Err(HttpErr::BadRequest(
+            "nothing was posted: say with -m what the files are and what matters in them".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item["name"].as_str().unwrap_or("");
+        let data = item["data"]
+            .as_str()
+            .ok_or_else(|| HttpErr::BadRequest(format!("missing file data for {name}")))?;
+        let bytes = BASE64
+            .decode(data)
+            .map_err(|e| HttpErr::BadRequest(format!("invalid base64 for {name}: {e}")))?;
+        let att = files::from_bytes(name, bytes)
+            .map_err(|e| HttpErr::BadRequest(format!("cannot attach {name}: {e}")))?;
+        out.push(att);
+    }
+    Ok(out)
 }
 
-fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpErr> {
+fn extras_with_files(body: &Value, files: Vec<Attachment>) -> Extras {
+    Extras { files, announce: body["announce"].as_bool() == Some(true) }
+}
+
+fn upload_to_s3(s3: &S3, file_ids: &[i64], files: &[Attachment]) -> Result<()> {
+    let mut uploaded: Vec<String> = Vec::with_capacity(file_ids.len());
+    for (id, att) in file_ids.iter().zip(files.iter()) {
+        let key = s3.key_for(*id);
+        if let Err(e) = s3.put(&key, att.mime, &att.bytes) {
+            for k in &uploaded {
+                let _ = s3.delete(k);
+            }
+            return Err(e);
+        }
+        uploaded.push(key);
+    }
+    Ok(())
+}
+
+fn delete_from_s3(s3: Option<&S3>, file_ids: &[i64]) {
+    if let Some(s3) = s3 {
+        for id in file_ids {
+            let _ = s3.delete(&s3.key_for(*id));
+        }
+    }
+}
+
+fn api_post(
+    store_mu: &Mutex<Store>,
+    s3: Option<&S3>,
+    path: &str,
+    body: &Value,
+) -> Result<Value, HttpErr> {
     let ts = now();
+    // Attachment endpoints hold the store lock only for metadata ops, never across S3 network I/O.
+    if path == "/api/v1/thread/new" {
+        let seat = parse_seat(&body["seat"])?;
+        let board_id = body["board_id"]
+            .as_i64()
+            .ok_or_else(|| HttpErr::BadRequest("missing board_id".to_string()))?;
+        let subject = body["subject"].as_str().map(str::trim).unwrap_or("");
+        if subject.is_empty() {
+            return Err(HttpErr::BadRequest("a thread needs a subject".to_string()));
+        }
+        let boards = parse_boards(&body["boards"]);
+        check_board(&seat, boards.as_deref(), board_id, "that board")?;
+        let tag = body["tag"].as_str();
+        let text = body["body"].as_str().unwrap_or("");
+        let files = parse_attachments(body, text)?;
+        let extras = extras_with_files(body, files);
+        if let Some(s3) = s3
+            && !extras.files.is_empty()
+        {
+            let (id, file_ids) = lock_store(store_mu)?
+                .new_thread_pending_files(board_id, &seat, subject, tag, text, &extras, ts)?;
+            if let Err(e) = upload_to_s3(s3, &file_ids, &extras.files) {
+                if let Ok(mut g) = store_mu.lock() {
+                    let _ = g.delete_thread(id);
+                }
+                return Err(HttpErr::Internal(e));
+            }
+            lock_store(store_mu)?.set_files_ready(&file_ids)?;
+            return Ok(json!({"id": id}));
+        }
+        let id = lock_store(store_mu)?
+            .new_thread_with(board_id, &seat, subject, tag, text, &extras, ts)?;
+        return Ok(json!({"id": id}));
+    }
+    if path == "/api/v1/thread/reply" {
+        let seat = parse_seat(&body["seat"])?;
+        let boards = parse_boards(&body["boards"]);
+        let text = body["body"].as_str().map(str::trim).unwrap_or("");
+        if text.is_empty() {
+            return Err(HttpErr::BadRequest("a reply needs text".to_string()));
+        }
+        let files = parse_attachments(body, text)?;
+        let extras = extras_with_files(body, files);
+        if let Some(s3) = s3
+            && !extras.files.is_empty()
+        {
+            let (thread, post_id, file_ids) = {
+                let mut g = lock_store(store_mu)?;
+                let thread = resolve_target_thread(&g, &seat, boards.as_deref(), body)?;
+                let (post_id, file_ids) = g.reply_pending_files(&thread, &seat, text, &extras, ts)?;
+                (thread, post_id, file_ids)
+            };
+            if let Err(e) = upload_to_s3(s3, &file_ids, &extras.files) {
+                if let Ok(mut g) = store_mu.lock() {
+                    let _ = g.rollback_post(post_id);
+                }
+                return Err(HttpErr::Internal(e));
+            }
+            let mut g = lock_store(store_mu)?;
+            g.set_files_ready(&file_ids)?;
+            g.mark_read(&seat.key, thread.id, post_id)?;
+            return Ok(json!({"thread_id": thread.id, "post_id": post_id, "subject": thread.subject}));
+        }
+        let mut g = lock_store(store_mu)?;
+        let thread = resolve_target_thread(&g, &seat, boards.as_deref(), body)?;
+        let post_id = g.reply_with(&thread, &seat, text, &extras, ts)?;
+        g.mark_read(&seat.key, thread.id, post_id)?;
+        return Ok(json!({"thread_id": thread.id, "post_id": post_id, "subject": thread.subject}));
+    }
+    let mut swept_ids = Vec::new();
+    let mut deleted_file_ids = Vec::new();
+    let res = {
+        let mut store = lock_store(store_mu)?;
+        api_post_locked(&mut store, path, body, ts, &mut swept_ids, &mut deleted_file_ids)
+    };
+    delete_from_s3(s3, &swept_ids);
+    delete_from_s3(s3, &deleted_file_ids);
+    res
+}
+
+fn lock_store(store: &Mutex<Store>) -> Result<std::sync::MutexGuard<'_, Store>, HttpErr> {
+    store.lock().map_err(|_| HttpErr::Internal(anyhow!("store lock poisoned")))
+}
+
+fn api_post_locked(
+    store: &mut Store,
+    path: &str,
+    body: &Value,
+    ts: i64,
+    swept_ids: &mut Vec<i64>,
+    deleted_file_ids: &mut Vec<i64>,
+) -> Result<Value, HttpErr> {
     match path {
         "/api/v1/context" => {
             let seat = parse_seat(&body["seat"])?;
@@ -396,33 +553,24 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                 "last_read": last_read,
             }))
         }
-        "/api/v1/thread/new" => {
+        "/api/v1/file" => {
             let seat = parse_seat(&body["seat"])?;
-            let board_id = body["board_id"]
+            let boards = parse_boards(&body["boards"]);
+            let id = body["id"]
                 .as_i64()
-                .ok_or_else(|| HttpErr::BadRequest("missing board_id".to_string()))?;
-            let subject = body["subject"].as_str().map(str::trim).unwrap_or("");
-            if subject.is_empty() {
-                return Err(HttpErr::BadRequest("a thread needs a subject".to_string()));
-            }
-            let boards = parse_boards(&body["boards"]);
-            check_board(&seat, boards.as_deref(), board_id, "that board")?;
-            let tag = body["tag"].as_str();
-            let text = body["body"].as_str().unwrap_or("");
-            let id = store.new_thread_with(board_id, &seat, subject, tag, text, &extras(body), ts)?;
-            Ok(json!({"id": id}))
-        }
-        "/api/v1/thread/reply" => {
-            let seat = parse_seat(&body["seat"])?;
-            let boards = parse_boards(&body["boards"]);
-            let text = body["body"].as_str().map(str::trim).unwrap_or("");
-            if text.is_empty() {
-                return Err(HttpErr::BadRequest("a reply needs text".to_string()));
-            }
-            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
-            let post_id = store.reply_with(&thread, &seat, text, &extras(body), ts)?;
-            store.mark_read(&seat.key, thread.id, post_id)?;
-            Ok(json!({"thread_id": thread.id, "post_id": post_id, "subject": thread.subject}))
+                .ok_or_else(|| HttpErr::BadRequest("missing file id".to_string()))?;
+            let (file, thread_id) = store
+                .file(id)?
+                .ok_or_else(|| HttpErr::NotFound(format!("there is no file {id}")))?;
+            let thread = store
+                .thread(&seat.key, thread_id)?
+                .ok_or_else(|| HttpErr::NotFound(format!("there is no thread #{thread_id}")))?;
+            check_board(&seat, boards.as_deref(), thread.board_id, &format!("thread #{thread_id}"))?;
+            Ok(json!({
+                "file": file_json(&file),
+                "thread_id": thread.id,
+                "subject": thread.subject,
+            }))
         }
         "/api/v1/thread/react" => {
             let seat = parse_seat(&body["seat"])?;
@@ -444,7 +592,7 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                 _ => return Err(HttpErr::BadRequest("status must be open or closed".to_string())),
             };
             let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
-            store.set_thread_status(thread.id, status, ts)?;
+            swept_ids.extend(store.set_thread_status(thread.id, status, ts)?);
             Ok(json!({"id": thread.id, "status": status, "subject": thread.subject}))
         }
         "/api/v1/thread/edit" => {
@@ -474,7 +622,8 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
                     thread.author, thread.id
                 )));
             }
-            store.delete_thread(thread.id)?;
+            let (_, file_ids) = store.delete_thread_with_files(thread.id)?;
+            deleted_file_ids.extend(file_ids);
             Ok(json!({"deleted": thread.id}))
         }
         "/api/v1/who" => {
@@ -555,22 +704,23 @@ fn api_post(store: &mut Store, path: &str, body: &Value) -> Result<Value, HttpEr
     }
 }
 
-fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
+fn handle(store: &Mutex<Store>, s3: Option<&S3>, request: &mut Request) -> Reply {
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     if path == "/healthz" {
         return reply(200, "text/plain", "ok".to_string());
     }
     if request.method() == &Method::Post && path.starts_with("/api/v1/") {
-        let body = match read_json_body(request) {
+        let limit = if matches!(path, "/api/v1/thread/new" | "/api/v1/thread/reply") {
+            MAX_UPLOAD_BODY_BYTES
+        } else {
+            MAX_BODY_BYTES
+        };
+        let body = match read_json_body(request, limit) {
             Ok(body) => body,
             Err(e) => return json_err(e),
         };
-        let mut guard = match store.lock() {
-            Ok(g) => g,
-            Err(_) => return json_err(HttpErr::Internal(anyhow!("store lock poisoned"))),
-        };
-        return match api_post(&mut guard, path, &body) {
+        return match api_post(store, s3, path, &body) {
             Ok(val) => json_ok(val),
             Err(e) => json_err(e),
         };
@@ -594,10 +744,22 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
         let found = guard.file(param(query, "id")).map(|f| f.map(|(f, _)| (guard.file_path(&f), f)));
         drop(guard);
         return match found {
-            Ok(Some((at, f))) => match std::fs::read(at) {
-                Ok(bytes) => send_file(&f.name, &f.mime, bytes, range_header.as_deref()),
-                Err(_) => reply(404, "text/plain", "this file is no longer kept".to_string()),
-            },
+            Ok(Some((_, f))) if f.gone => {
+                reply(404, "text/plain", "this file is no longer kept".to_string())
+            }
+            Ok(Some((at, f))) => {
+                if let Some(s3) = s3 {
+                    match s3.get(&s3.key_for(f.id)) {
+                        Ok(Some(bytes)) => return send_file(&f.name, &f.mime, bytes, range_header.as_deref()),
+                        Ok(None) => {}
+                        Err(e) => return reply(502, "text/plain", format!("{e:#}")),
+                    }
+                }
+                match std::fs::read(at) {
+                    Ok(bytes) => send_file(&f.name, &f.mime, bytes, range_header.as_deref()),
+                    Err(_) => reply(404, "text/plain", "this file is no longer kept".to_string()),
+                }
+            }
             Ok(None) => reply(404, "text/plain", "there is no such file".to_string()),
             Err(e) => reply(500, "text/plain", format!("{e:#}")),
         };
@@ -616,20 +778,26 @@ fn handle(store: &Mutex<Store>, request: &mut Request) -> Reply {
 /// Serves the web view and optional remote CLI/hook HTTP API.
 pub fn serve(db: &Path, host: &str, port: u16) -> Result<()> {
     let store = Arc::new(Mutex::new(Store::open(db)?));
+    let s3 = S3::from_env()?.map(Arc::new);
     let server =
         Arc::new(Server::http((host, port)).map_err(|e| anyhow!("{host}:{port}: {e}"))?);
-    println!("Agent board at http://{host}:{port}");
-    serve_loop(store, server)
+    if s3.is_some() {
+        println!("Agent board at http://{host}:{port} (S3 attachments enabled)");
+    } else {
+        println!("Agent board at http://{host}:{port}");
+    }
+    serve_loop(store, s3, server)
 }
 
-fn serve_loop(store: Arc<Mutex<Store>>, server: Arc<Server>) -> Result<()> {
+fn serve_loop(store: Arc<Mutex<Store>>, s3: Option<Arc<S3>>, server: Arc<Server>) -> Result<()> {
     let mut handles = Vec::new();
     for _ in 0..WORKER_THREADS {
         let store = Arc::clone(&store);
+        let s3 = s3.clone();
         let server = Arc::clone(&server);
         handles.push(std::thread::spawn(move || {
             while let Ok(mut request) = server.recv() {
-                let response = handle(&store, &mut request);
+                let response = handle(&store, s3.as_deref(), &mut request);
                 let _ = request.respond(response);
             }
         }));
@@ -661,7 +829,7 @@ mod tests {
         let srv = Arc::clone(&server);
         let st = Arc::clone(&store);
         let t = std::thread::spawn(move || {
-            let _ = serve_loop(st, srv);
+            let _ = serve_loop(st, None, srv);
         });
 
         let health = ureq::get(&format!("{url}/healthz")).call().unwrap();
@@ -693,7 +861,7 @@ mod tests {
         // pm posts mentioning @art on shared repo a.
         let pm_boards = [a_id, m_id];
         let tid = remote
-            .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art", false)
+            .new_thread(&pm, Some(&pm_boards), a_id, "api test", Some("k8s"), "hi @art", false, &[])
             .unwrap();
         let list = remote
             .list_threads(&art, Some(&[a_id, m_id]), None, Some("K8S"), ThreadFilter::Open, 20)
@@ -705,8 +873,8 @@ mod tests {
         let other_boards = [b_id, m_id];
         assert!(remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).is_err());
         assert!(remote.read_thread(&other, None, Some(tid), None, false).is_err());
-        assert!(remote.reply(&other, Some(&other_boards), Some(tid), None, "barging in", false).is_err());
-        assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "", false).is_err());
+        assert!(remote.reply(&other, Some(&other_boards), Some(tid), None, "barging in", false, &[]).is_err());
+        assert!(remote.new_thread(&other, Some(&other_boards), a_id, "not mine", None, "", false, &[]).is_err());
         assert!(remote.list_threads(&other, None, None, None, ThreadFilter::Open, 20).is_err());
 
         // Wait hook wakes art.
@@ -724,7 +892,7 @@ mod tests {
         // Reading by tag marks read and replying by tag works.
         let read = remote.read_thread(&art, Some(&[a_id, m_id]), None, Some("k8s"), true).unwrap();
         assert_eq!(read.posts.len(), 1);
-        let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it", false).unwrap();
+        let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it", false, &[]).unwrap();
         assert_eq!(rtid, tid);
         assert_eq!(subj, "api test");
 
@@ -802,5 +970,112 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
         assert_eq!(parse_byte_range("items=0-1", 100), None);
         assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn remote_attachments_roundtrip_with_s3() {
+        use std::collections::HashMap;
+
+        let s3_srv = Arc::new(Server::http(("127.0.0.1", 0)).unwrap());
+        let s3_addr = s3_srv.server_addr().to_ip().unwrap();
+        let s3_url = format!("http://{s3_addr}");
+        let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let blobs_bg = Arc::clone(&blobs);
+        let s3_srv_bg = Arc::clone(&s3_srv);
+        let s3_thread = std::thread::spawn(move || {
+            while let Ok(mut req) = s3_srv_bg.recv() {
+                let key = req.url().to_string();
+                match req.method() {
+                    Method::Put => {
+                        let mut data = Vec::new();
+                        req.as_reader().read_to_end(&mut data).unwrap();
+                        blobs_bg.lock().unwrap().insert(key, data);
+                        let _ = req.respond(Response::from_string("").with_status_code(200));
+                    }
+                    Method::Get => match blobs_bg.lock().unwrap().get(&key).cloned() {
+                        Some(data) => {
+                            let _ = req.respond(Response::from_data(data).with_status_code(200));
+                        }
+                        None => {
+                            let _ = req.respond(Response::from_string("NoSuchKey").with_status_code(404));
+                        }
+                    },
+                    Method::Delete => {
+                        blobs_bg.lock().unwrap().remove(&key);
+                        let _ = req.respond(Response::from_string("").with_status_code(204));
+                    }
+                    _ => {
+                        let _ = req.respond(Response::from_string("").with_status_code(405));
+                    }
+                }
+            }
+        });
+
+        let s3 = Arc::new(S3::new(&s3_url, "agent-board", "us-east-1", "files", "ak", "sk").unwrap());
+        let db = temp_db();
+        let store = Arc::new(Mutex::new(Store::open(&db).unwrap()));
+        let server = Arc::new(Server::http(("127.0.0.1", 0)).unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let url = format!("http://{addr}");
+        let srv = Arc::clone(&server);
+        let st = Arc::clone(&store);
+        let s3_for_srv = Arc::clone(&s3);
+        let t = std::thread::spawn(move || {
+            let _ = serve_loop(st, Some(s3_for_srv), srv);
+        });
+
+        let remote = Remote::new(&url);
+        let alice = Seat { key: "name:alice".into(), name: "alice".into(), kind: SeatKind::Named };
+        let bob = Seat { key: "name:bob".into(), name: "bob".into(), kind: SeatKind::Named };
+        let repo_a = ("repo:a".to_string(), "repo-a".to_string());
+        let repo_b = ("repo:b".to_string(), "repo-b".to_string());
+        let ctx_a = remote.context(&alice, None, "idle", Some(&repo_a)).unwrap();
+        let ctx_b = remote.context(&bob, None, "idle", Some(&repo_b)).unwrap();
+        let a_id = ctx_a.repo.unwrap().id;
+        let b_id = ctx_b.repo.unwrap().id;
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfakepngdata".to_vec();
+        let md_bytes = b"# Plan\nline two\n".to_vec();
+        let png = files::from_bytes("shot.png", png_bytes.clone()).unwrap();
+        let md = files::from_bytes("plan.md", md_bytes.clone()).unwrap();
+
+        let tid = remote
+            .new_thread(&alice, Some(&[a_id, ctx_a.machine.id]), a_id, "Screenshot", None, "see attached", false, &[png])
+            .unwrap();
+        remote
+            .reply(&alice, Some(&[a_id, ctx_a.machine.id]), Some(tid), None, "and notes", false, &[md])
+            .unwrap();
+
+        // Thread posts expose both attached files and mark them ready.
+        let read = remote.read_thread(&alice, Some(&[a_id, ctx_a.machine.id]), Some(tid), None, false).unwrap();
+        let f_png = &read.posts[0].files[0];
+        let f_md = &read.posts[1].files[0];
+        assert!(!f_png.gone && f_png.mime == "image/png");
+        assert!(!f_md.gone && f_md.lines == Some(2));
+        assert_eq!(blobs.lock().unwrap().len(), 2);
+
+        // Fetch inline image and markdown bytes via GET /file?id=...
+        assert_eq!(remote.fetch_file_bytes(f_png.id).unwrap(), png_bytes);
+        assert_eq!(remote.fetch_file_bytes(f_md.id).unwrap(), md_bytes);
+
+        // Authenticated metadata check enforces board visibility.
+        assert!(remote.file_info(&bob, Some(&[b_id, ctx_b.machine.id]), f_png.id).is_err());
+        let (info, info_tid, _) = remote.file_info(&alice, Some(&[a_id, ctx_a.machine.id]), f_png.id).unwrap();
+        assert_eq!(info.id, f_png.id);
+        assert_eq!(info_tid, tid);
+
+        // Deleting the thread also deletes its objects from S3.
+        remote.delete_thread(&alice, Some(&[a_id, ctx_a.machine.id]), tid).unwrap();
+        assert!(blobs.lock().unwrap().is_empty());
+
+        for _ in 0..WORKER_THREADS {
+            server.unblock();
+        }
+        s3_srv.unblock();
+        let _ = t.join();
+        let _ = s3_thread.join();
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db.with_extension("db-shm"));
     }
 }
