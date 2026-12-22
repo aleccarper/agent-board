@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 pub const MARKDOWN: &str = "text/markdown";
-const ALLOWED: &str = "only markdown (.md) and pictures (png, jpg, gif, webp) can be attached";
+const ALLOWED: &str = "only markdown (.md), pictures (png, jpg, gif, webp) and video (mp4) can be attached";
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_FILES_PER_POST: usize = 10;
 /// Attachments of a closed thread are deleted this long after it closes.
@@ -70,6 +70,7 @@ fn allowed_type(name: &str) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        "mp4" => Some("video/mp4"),
         _ => None,
     }
 }
@@ -82,6 +83,8 @@ fn matches_type(bytes: &[u8], mime: &str) -> bool {
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        // ISO BMFF containers (MP4/M4V) place the `ftyp` box type at offset 4.
+        "video/mp4" => bytes.get(4..8) == Some(b"ftyp"),
         _ => false,
     }
 }
@@ -211,8 +214,11 @@ mod tests {
         }
         assert_eq!(allowed_type("Proposal.MD"), Some(MARKDOWN));
         assert_eq!(allowed_type("shot.JPG"), Some("image/jpeg"));
+        assert_eq!(allowed_type("clip.MP4"), Some("video/mp4"));
         assert!(matches_type(b"# plan\n", MARKDOWN) && !matches_type(b"\x89PNG\0", MARKDOWN));
         assert!(matches_type(b"\x89PNG\r\n\x1a\n...", "image/png"));
+        assert!(matches_type(b"\x00\x00\x00\x18ftypmp42", "video/mp4"));
+        assert!(!matches_type(b"not a video", "video/mp4"));
         assert!(!matches_type(b"API_KEY=1", "image/png") && !matches_type(b"RIFF", "image/webp"));
     }
 }
