@@ -1,7 +1,7 @@
 use crate::files::{Attachment, KEEP_AFTER_CLOSE_SECS};
-use crate::identity::{Seat, SeatKind, mentions};
+use crate::identity::{Seat, SeatKind, mentions, origin_url_key};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -383,6 +383,11 @@ impl Store {
         if let Some(row) = find(&self.conn)? {
             return Ok(row);
         }
+        // The repository may have a board from when it went by its folder.
+        self.merge_clones(|git_dir| origin_url_key(Path::new(git_dir)))?;
+        if let Some(row) = find(&self.conn)? {
+            return Ok(row);
+        }
         let taken: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM boards WHERE name = ?1)",
             [name],
@@ -394,6 +399,47 @@ impl Store {
             params![key, name],
         )?;
         find(&self.conn)?.context("board vanished after insert")
+    }
+
+    /// Gives boards kept under a folder the key of their repository, and folds those of several
+    /// clones into the oldest one. `origin_key` finds the repository of a git directory.
+    fn merge_clones(&mut self, origin_key: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let boards = tx
+            .prepare("SELECT id, key FROM boards WHERE key LIKE '/%' ORDER BY id")?
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, folder) in boards {
+            let Some(key) = origin_key(&folder) else { continue };
+            let keeper: Option<i64> =
+                tx.query_row("SELECT id FROM boards WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+            let Some(keeper) = keeper else {
+                tx.execute("UPDATE boards SET key = ?2 WHERE id = ?1", params![id, key])?;
+                continue;
+            };
+            let ids = params![id, keeper];
+            tx.execute("UPDATE threads SET board_id = ?2 WHERE board_id = ?1", ids)?;
+            tx.execute("UPDATE posts SET board_id = ?2 WHERE board_id = ?1", ids)?;
+            tx.execute(
+                "INSERT INTO cursors(seat, board_id, last_post_id)
+                 SELECT seat, ?2, last_post_id FROM cursors WHERE board_id = ?1
+                 ON CONFLICT(seat, board_id) DO UPDATE
+                    SET last_post_id = MAX(last_post_id, excluded.last_post_id)",
+                ids,
+            )?;
+            tx.execute("DELETE FROM cursors WHERE board_id = ?1", [id])?;
+            // What was open to the clone stays open; what the clone opened does not carry over,
+            // since that would open the whole repository's board.
+            tx.execute(
+                "INSERT OR IGNORE INTO shares(board_id, reader_id)
+                 SELECT board_id, ?2 FROM shares WHERE reader_id = ?1 AND board_id != ?2",
+                ids,
+            )?;
+            tx.execute("DELETE FROM shares WHERE board_id = ?1 OR reader_id = ?1", [id])?;
+            tx.execute("DELETE FROM boards WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn board_by_name(&self, name: &str) -> Result<Option<BoardRow>> {
@@ -1277,6 +1323,30 @@ mod tests {
         s.delete_thread(id).unwrap();
         let left: i64 = s.conn.query_row("SELECT COUNT(*) FROM reactions", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn boards_of_clones_are_folded_into_the_oldest() {
+        let mut s = store();
+        let (art, pm) = (seat("art"), seat("pm"));
+        let main = s.board("/game/.git", "game").unwrap().id;
+        let other = s.board("/other/.git", "other").unwrap().id;
+        let shoot = s.board("/shoot/.git", "shoot").unwrap().id;
+        s.new_thread(main, &pm, "here", None, "", 1).unwrap();
+        let stray = s.new_thread(shoot, &pm, "stray", None, "", 2).unwrap();
+        s.ensure_cursor(&art.key, shoot).unwrap();
+        s.share(other, "shoot").unwrap();
+        s.share(shoot, EVERYONE).unwrap();
+
+        s.merge_clones(|dir| (dir != "/other/.git").then(|| "host/org/game".to_string())).unwrap();
+        let names: Vec<String> = s.boards().unwrap().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["game", "other"]);
+        assert_eq!(s.board("host/org/game", "game").unwrap().id, main);
+        assert_eq!(s.thread(&art.key, stray).unwrap().unwrap().board, "game");
+        assert_eq!(s.posts(stray).unwrap()[0].board, "game");
+        assert_eq!(s.shared_with(Some(main)).unwrap()[0].name, "other");
+        assert!(s.open_to(main).unwrap().is_empty());
+        assert!(s.digest(&art, Some(main), 99, 3).unwrap().is_empty());
     }
 
     #[test]

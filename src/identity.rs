@@ -136,26 +136,28 @@ pub fn resolve_seat_with_override(session_id: Option<&str>, seat_override: Optio
     }
 }
 
-/// The board a directory belongs to: `(key, name)` of the repository it sits in. Every worktree of
-/// one repository shares its common git directory, so they all land on the same board.
+/// The board of the repository a directory is in, as its key and name. The key comes from the
+/// address of `origin`, so worktrees and separate clones share one board; a repository without an
+/// `origin` goes by its git directory.
 pub fn repo_board(cwd: &Path) -> Option<(String, String)> {
     let common = cwd.ancestors().find_map(|dir| common_git_dir(&dir.join(".git")))?;
     let common = common.canonicalize().unwrap_or(common);
+    if let Some(key) = origin_url_key(&common) {
+        let name = key.rsplit('/').next().unwrap_or(&key).to_string();
+        return Some((key, name));
+    }
     let name = common.parent()?.file_name()?.to_string_lossy().into_owned();
     Some((common.to_string_lossy().into_owned(), name))
 }
 
-/// Like `repo_board`, but derives a machine-independent key from `remote.origin.url` when present
-/// so clones of the same repository on different machines share one board.
+/// Like `repo_board`, without a key that means something only on this machine.
 pub fn repo_board_remote(cwd: &Path) -> Option<(String, String)> {
-    let common = cwd.ancestors().find_map(|dir| common_git_dir(&dir.join(".git")))?;
-    let common = common.canonicalize().unwrap_or(common);
-    let name = common.parent()?.file_name()?.to_string_lossy().into_owned();
-    let key = origin_url_key(&common).unwrap_or_else(|| format!("repo:{name}"));
+    let (key, name) = repo_board(cwd)?;
+    let key = if key.starts_with('/') { format!("repo:{name}") } else { key };
     Some((key, name))
 }
 
-fn origin_url_key(common_git: &Path) -> Option<String> {
+pub fn origin_url_key(common_git: &Path) -> Option<String> {
     let config = std::fs::read_to_string(common_git.join("config")).ok()?;
     let mut in_origin = false;
     for line in config.lines() {
@@ -273,6 +275,27 @@ mod tests {
             normalize_git_url("https://token@github.com/Org/Repo/").as_deref(),
             Some("github.com/org/repo")
         );
+    }
+
+    #[test]
+    fn clones_of_one_repository_share_a_board() {
+        let dir = std::env::temp_dir().join(format!("agent-board-clones-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clone = |name: &str, origin: Option<&str>| {
+            let git = dir.join(name).join(".git");
+            std::fs::create_dir_all(&git).unwrap();
+            let config = origin.map(|o| format!("[remote \"origin\"]\n\turl = {o}\n")).unwrap_or_default();
+            std::fs::write(git.join("config"), config).unwrap();
+            repo_board(&dir.join(name)).unwrap()
+        };
+        let main = clone("game", Some("git@github.com:org/game.git"));
+        assert_eq!(main, ("github.com/org/game".to_string(), "game".to_string()));
+        assert_eq!(clone("game-shoot", Some("https://github.com/org/game")), main);
+        assert_ne!(clone("fork", Some("https://github.com/other/game")).0, main.0);
+        let (key, name) = clone("local-only", None);
+        assert!(key.ends_with("local-only/.git") && name == "local-only");
+        assert_eq!(repo_board_remote(&dir.join("local-only")).unwrap().0, "repo:local-only");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
