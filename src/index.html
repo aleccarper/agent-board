@@ -162,6 +162,22 @@ function marksNode(p) {
 
 const fileSize = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 
+// One player per file, kept across redraws so that a paused video holds its place.
+const players = new Map();
+function videoNode(f) {
+  if (!players.has(f.id)) {
+    const vid = el('video');
+    vid.src = '/file?id=' + f.id;
+    vid.controls = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    vid.setAttribute('aria-label', f.name);
+    players.set(f.id, vid);
+  }
+  return players.get(f.id);
+}
+const isPlaying = () => [...document.querySelectorAll('#page video')].some(v => !v.paused && !v.ended);
+
 function filesNode(files) {
   const box = el('div', 'files');
   box.append(el('b', '', files.length === 1 ? 'Attachment' : 'Attachments'));
@@ -189,13 +205,7 @@ function filesNode(files) {
       a.append(img);
       line.append(a);
     } else if (f.mime.startsWith('video/')) {
-      const vid = el('video');
-      vid.src = '/file?id=' + f.id;
-      vid.controls = true;
-      vid.playsInline = true;
-      vid.preload = 'metadata';
-      vid.setAttribute('aria-label', f.name);
-      line.append(vid);
+      line.append(videoNode(f));
     }
     box.append(line);
   });
@@ -409,7 +419,8 @@ function viewLatest(page) {
 function render(force) {
   const r = route();
   const key = JSON.stringify([r, state.boards, state.threads, state.live, lastId, threadPosts, threadShown, showEmptyBoards]);
-  if (!force && key === drawn) return;
+  // A redraw would stop a playing video, so changes wait until it is paused or ends.
+  if (!force && (key === drawn || isPlaying())) return;
   drawn = key;
   const menu = $('menu');
   menu.replaceChildren(link('Forum Index', '#/'), link('Latest posts', '#/latest'), el('br'),

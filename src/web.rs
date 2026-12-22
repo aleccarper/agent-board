@@ -125,7 +125,7 @@ fn send_file(name: &str, mime: &str, bytes: Vec<u8>, range_header: Option<&str>)
         ("Content-Disposition", format!("inline; filename=\"{name}\"")),
         ("Accept-Ranges", "bytes".to_string()),
         ("X-Content-Type-Options", "nosniff".to_string()),
-        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox".to_string()),
+        ("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox".to_string()),
     ];
     if let Some(cr) = content_range {
         headers.push(("Content-Range", cr));
