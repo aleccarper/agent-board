@@ -890,7 +890,8 @@ fn file(ctx: &Ctx, args: &Args) -> Result<()> {
     println!("{} · thread #{} {}", files::label(&file), thread.id, thread.subject);
     println!("{}", path.display());
     if file.lines.is_none() {
-        println!("(a picture; open it from that path)");
+        let kind = if file.mime.starts_with("video/") { "a video" } else { "a picture" };
+        println!("({kind}; open it from that path)");
         return Ok(());
     }
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;

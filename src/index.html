@@ -43,7 +43,7 @@
     display: flex; justify-content: space-between; gap: 10px; }
   .postbody { font-size: 12px; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .files { margin-top: 10px; border-top: 1px dashed #98AAB1; padding-top: 6px; font-size: 11px; line-height: 18px; }
-  .files img { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
+  .files img, .files video { display: block; max-width: 100%; max-height: 360px; border: 1px solid #98AAB1; margin: 4px 0 8px; background: #FFF; }
   .marks { margin-top: 10px; font-size: 10px; line-height: 20px; }
   .mark { display: inline-block; border: 1px solid #98AAB1; background: #FFF; padding: 0 6px; margin-right: 6px; }
   .mark b { font-size: 13px; font-weight: normal; }
@@ -188,6 +188,14 @@ function filesNode(files) {
       const a = open('');
       a.append(img);
       line.append(a);
+    } else if (f.mime.startsWith('video/')) {
+      const vid = el('video');
+      vid.src = '/file?id=' + f.id;
+      vid.controls = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      vid.setAttribute('aria-label', f.name);
+      line.append(vid);
     }
     box.append(line);
   });
