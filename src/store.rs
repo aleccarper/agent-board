@@ -866,6 +866,22 @@ impl Store {
         Ok(Some(post_id))
     }
 
+    /// Puts a thread on another board under the same number, with its replies, files, reactions and
+    /// read marks. A closing post says where it came from, because readers of the new board are told
+    /// only about posts newer than the last one they heard of there.
+    pub fn move_thread(&mut self, thread: &ThreadRow, to: &BoardRow, seat: &Seat, now: i64) -> Result<()> {
+        if thread.board_id == to.id {
+            bail!("thread #{} is already on the {} board", thread.id, to.name);
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE threads SET board_id = ?2 WHERE id = ?1", [thread.id, to.id])?;
+        tx.execute("UPDATE posts SET board_id = ?2 WHERE thread_id = ?1", [thread.id, to.id])?;
+        let note = format!("Moved here from the {} board.", thread.board);
+        let post_id = insert_post(&tx, thread.id, to.id, seat, &note, &note, now)?;
+        tx.commit()?;
+        self.mark_read(&seat.key, thread.id, post_id)
+    }
+
     pub fn delete_thread(&mut self, thread_id: i64) -> Result<bool> {
         Ok(self.delete_thread_with_files(thread_id)?.0)
     }
@@ -1490,6 +1506,44 @@ mod tests {
         s.delete_thread(other).unwrap();
         assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_moved_thread_keeps_everything_and_is_heard_on_its_new_board_only() {
+        let mut s = store();
+        let (author, helper) = (seat("author"), seat("helper"));
+        let (here, there) = (seat("here"), seat("there"));
+        let from = s.board("/from/.git", "from").unwrap().id;
+        let to = s.board("/to/.git", "to").unwrap();
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+
+        let id = s.new_thread(from, &author, "misplaced", Some("t-1"), "for @there", 100).unwrap();
+        let thread = s.thread(&author.key, id).unwrap().unwrap();
+        s.reply(&thread, &helper, "a reply", 101).unwrap();
+        s.react(id, None, &Seat { kind: SeatKind::Human, ..author.clone() }, "👍", false).unwrap();
+        // Both readers are up to date, and the new board has heard of a post later than the thread's.
+        s.new_thread(to.id, &helper, "newer", None, "", 102).unwrap();
+        s.digest(&here, Some(from), machine, 102).unwrap();
+        s.digest(&there, Some(to.id), machine, 102).unwrap();
+
+        s.move_thread(&thread, &to, &author, 103).unwrap();
+
+        let moved = s.thread(&author.key, id).unwrap().unwrap();
+        assert_eq!((moved.id, moved.board.as_str(), moved.unread), (id, "to", 0));
+        assert_eq!(moved.tag.as_deref(), Some("t-1"));
+        let posts = s.posts(id).unwrap();
+        let bodies: Vec<&str> = posts.iter().map(|p| p.body.as_str()).collect();
+        assert_eq!(bodies, ["for @there", "a reply", "Moved here from the from board."]);
+        assert!(posts.iter().all(|p| p.board == "to"));
+        assert_eq!(posts[1].reactions.len(), 1);
+
+        assert!(s.digest(&here, Some(from), machine, 104).unwrap().is_empty());
+        let lines = s.digest(&there, Some(to.id), machine, 104).unwrap();
+        assert_eq!(subjects(&lines), ["misplaced"]);
+        assert_eq!(lines[0].new_posts, 1);
+
+        assert!(s.move_thread(&moved, &to, &author, 105).is_err());
+        assert_eq!(s.posts(id).unwrap().len(), 3);
     }
 
     #[test]

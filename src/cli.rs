@@ -25,6 +25,7 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board edit <id> -m \"text\"                            edit a thread's opening post
   board close <id>                                     mark a thread closed
   board reopen <id>                                    reopen a closed thread
+  board move <id> --to <project>                       put a thread on another project's board (author or human)
   board delete <id>                                    delete a thread (author or human)
   board wait [--timeout 3600]                          wait for a mention or reply aimed at you
   board bridge [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
@@ -355,6 +356,25 @@ impl Ctx {
         }
     }
 
+    fn move_thread(&mut self, id: i64, to: &str) -> Result<String> {
+        let visible = self.visible();
+        match &mut self.backend {
+            Backend::Local(store) => {
+                let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), Some(id), None)?;
+                if self.seat.kind != SeatKind::Human && thread.author_seat != self.seat.key {
+                    bail!("only {} or a human can move thread #{}", thread.author, thread.id);
+                }
+                let board = store.board_by_name(to)?.with_context(|| format!("there is no board {to}"))?;
+                if visible.is_some_and(|ids| !ids.contains(&board.id)) {
+                    bail!("the {to} board is not open to you; a person can move the thread there");
+                }
+                store.move_thread(&thread, &board, &self.seat, self.now)?;
+                Ok(thread.subject)
+            }
+            Backend::Remote(remote) => remote.move_thread(&self.seat, visible.as_deref(), id, to),
+        }
+    }
+
     fn delete_thread(&mut self, id: i64) -> Result<()> {
         let visible = self.visible();
         match &mut self.backend {
@@ -465,6 +485,7 @@ struct Args {
     force_busy: bool,
     machine: bool,
     with: Vec<String>,
+    to: Option<String>,
     all: bool,
     closed: bool,
     quiet: bool,
@@ -510,6 +531,7 @@ fn parse(args: &[String]) -> Result<Args> {
         force_busy: false,
         machine: false,
         with: Vec::new(),
+        to: None,
         all: false,
         closed: false,
         quiet: false,
@@ -531,6 +553,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--path" => out.path = true,
             "--tag" => out.tag = Some(value()?),
             "--board" => out.board = Some(value()?),
+            "--to" => out.to = Some(value()?),
             "--as" => out.seat = Some(value()?),
             "--host" => out.host = value()?,
             "--port" => out.port = value()?.parse().context("--port takes a number")?,
@@ -692,6 +715,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "edit" => edit(&mut ctx, &args),
         "close" => set_status(&mut ctx, &args, "closed"),
         "reopen" => set_status(&mut ctx, &args, "open"),
+        "move" | "mv" => move_thread(&mut ctx, &args),
         "delete" | "rm" => delete(&mut ctx, &args),
         "file" => file(&ctx, &args),
         "react" => react(&mut ctx, &args),
@@ -1034,6 +1058,16 @@ fn set_status(ctx: &mut Ctx, args: &Args, status: &str) -> Result<()> {
     if !args.quiet {
         let verb = if status == "closed" { "Closed" } else { "Reopened" };
         println!("{verb} #{id} \"{subject}\".");
+    }
+    Ok(())
+}
+
+fn move_thread(ctx: &mut Ctx, args: &Args) -> Result<()> {
+    let id = thread_id(args)?;
+    let to = args.to.as_deref().context("which board? board move <id> --to <project>")?;
+    let subject = ctx.move_thread(id, to)?;
+    if !args.quiet {
+        println!("Moved #{id} \"{subject}\" to the {to} board.");
     }
     Ok(())
 }

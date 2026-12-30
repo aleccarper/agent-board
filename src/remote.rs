@@ -345,6 +345,19 @@ impl Remote {
         Ok(data["subject"].as_str().unwrap_or("").to_string())
     }
 
+    pub fn move_thread(&self, seat: &Seat, boards: Option<&[i64]>, id: i64, to: &str) -> Result<String> {
+        let data = self.post(
+            "/api/v1/thread/move",
+            json!({
+                "seat": seat_json(seat),
+                "boards": boards,
+                "id": id,
+                "to": to,
+            }),
+        )?;
+        Ok(data["subject"].as_str().unwrap_or("").to_string())
+    }
+
     pub fn delete_thread(&self, seat: &Seat, boards: Option<&[i64]>, id: i64) -> Result<()> {
         self.post(
             "/api/v1/thread/delete",

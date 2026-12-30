@@ -612,6 +612,31 @@ fn api_post_locked(
             store.edit_opening_post(thread.id, text)?;
             Ok(json!({"id": thread.id, "subject": thread.subject}))
         }
+        "/api/v1/thread/move" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let to = body["to"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| HttpErr::BadRequest("missing the board to move to".to_string()))?;
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            if seat.kind != SeatKind::Human && thread.author_seat != seat.key {
+                return Err(HttpErr::Forbidden(format!(
+                    "only {} or a human can move thread #{}",
+                    thread.author, thread.id
+                )));
+            }
+            let board = store
+                .board_by_name(to)?
+                .ok_or_else(|| HttpErr::NotFound(format!("there is no board {to}")))?;
+            if seat.kind != SeatKind::Human && !boards.is_some_and(|ids| ids.contains(&board.id)) {
+                return Err(HttpErr::Forbidden(format!(
+                    "the {to} board is not open to you; a person can move the thread there"
+                )));
+            }
+            store.move_thread(&thread, &board, &seat, ts)?;
+            Ok(json!({"id": thread.id, "board": board.name, "subject": thread.subject}))
+        }
         "/api/v1/thread/delete" => {
             let seat = parse_seat(&body["seat"])?;
             let boards = parse_boards(&body["boards"]);
@@ -945,6 +970,21 @@ mod tests {
                 .unwrap(),
             WaitAction::Stop
         ));
+
+        // Only the author or a human can move a thread, and an agent only to a board it can use.
+        let person = Seat { key: "human:sam".into(), name: "sam".into(), kind: SeatKind::Human };
+        assert!(remote.move_thread(&art, Some(&[a_id, b_id, m_id]), tid, "b").is_err());
+        let refused = remote.move_thread(&pm, Some(&pm_boards), tid, "b").unwrap_err();
+        assert!(refused.to_string().contains("not open to you"), "{refused}");
+        assert!(remote.move_thread(&person, None, tid, "nowhere").is_err());
+        assert!(remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).is_err());
+        assert_eq!(remote.move_thread(&person, None, tid, "b").unwrap(), "api test");
+        assert_eq!(
+            remote.read_thread(&other, Some(&other_boards), Some(tid), None, false).unwrap().thread.board,
+            "b"
+        );
+        assert!(remote.read_thread(&pm, Some(&pm_boards), Some(tid), None, false).is_err());
+        remote.move_thread(&pm, Some(&[a_id, b_id, m_id]), tid, "a").unwrap();
 
         // Author can delete cleanly.
         remote.delete_thread(&pm, Some(&[a_id, m_id]), tid).unwrap();
