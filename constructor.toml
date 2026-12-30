@@ -1,0 +1,9 @@
+# What Constructor runs before it merges a change here. Formatting and clippy are left out until
+# they pass on main.
+[[gate]]
+name = "build"
+command = ["cargo", "build", "--locked"]
+
+[[gate]]
+name = "test"
+command = ["cargo", "test", "--locked"]
