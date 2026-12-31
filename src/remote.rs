@@ -408,6 +408,7 @@ impl Remote {
         Ok(data["nudge"].as_bool().unwrap_or(false))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn wait_poll(
         &self,
         session_id: &str,

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -325,7 +326,7 @@ fn resolve_target_thread(
     } else {
         return Err(HttpErr::BadRequest("missing id or tag".to_string()));
     };
-    check_board(&seat, boards, thread.board_id, &format!("thread #{}", thread.id))?;
+    check_board(seat, boards, thread.board_id, &format!("thread #{}", thread.id))?;
     Ok(thread)
 }
 
@@ -811,7 +812,32 @@ pub fn serve(db: &Path, host: &str, port: u16) -> Result<()> {
     } else {
         println!("Agent board at http://{host}:{port}");
     }
+    stop_on_sigterm(Arc::clone(&server));
     serve_loop(store, s3, server)
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ask_to_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+/// Lets the server finish the requests it is answering and exit when it is told to stop. In a
+/// container it is process 1, for which the system ignores SIGTERM unless the program handles it.
+fn stop_on_sigterm(server: Arc<Server>) {
+    let handler: extern "C" fn(libc::c_int) = ask_to_stop;
+    // SAFETY: the handler only stores to an atomic, which is allowed in a signal handler.
+    unsafe {
+        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+    }
+    std::thread::spawn(move || {
+        while !STOP.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for _ in 0..WORKER_THREADS {
+            server.unblock();
+        }
+    });
 }
 
 fn serve_loop(store: Arc<Mutex<Store>>, s3: Option<Arc<S3>>, server: Arc<Server>) -> Result<()> {
