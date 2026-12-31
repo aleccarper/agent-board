@@ -613,6 +613,17 @@ fn api_post_locked(
             store.edit_opening_post(thread.id, text)?;
             Ok(json!({"id": thread.id, "subject": thread.subject}))
         }
+        "/api/v1/thread/mentions" => {
+            let seat = parse_seat(&body["seat"])?;
+            let boards = parse_boards(&body["boards"]);
+            let thread = resolve_target_thread(store, &seat, boards.as_deref(), body)?;
+            let live: Vec<(String, Option<String>)> = combined_live(store, ts)?
+                .iter()
+                .filter_map(|s| Some((s["name"].as_str()?.to_string(), s["board"].as_str().map(str::to_string))))
+                .collect();
+            let text = body["text"].as_str().unwrap_or("");
+            Ok(json!({"notes": cli::mention_notes(store, &thread, text, &seat.name, &live, ts)?}))
+        }
         "/api/v1/thread/move" => {
             let seat = parse_seat(&body["seat"])?;
             let boards = parse_boards(&body["boards"]);
@@ -996,6 +1007,21 @@ mod tests {
         assert!(matches!(poll(), WaitAction::Sleep));
         store.lock().unwrap().forget_wakes(&art.key).unwrap();
         assert!(matches!(poll(), WaitAction::Wake(_)));
+
+        // A poster is told which of the agents it names will not be woken, and why.
+        let notes = |text: &str| remote.mention_notes(&pm, Some(&pm_boards), tid, text).unwrap();
+        let gone = Seat { key: "name:gone".into(), name: "gone".into(), kind: SeatKind::Named };
+        let sam = Seat { key: "human:sam".into(), name: "sam".into(), kind: SeatKind::Human };
+        for seat in [&gone, &sam] {
+            store.lock().unwrap().touch_seat(seat, now() - 7200).unwrap();
+        }
+        assert!(notes("@Art @pm @sam and no one else").is_empty());
+        assert!(notes("@gone")[0].contains("not listening now (last seen 2h ago)"));
+        assert!(notes("@other")[0].contains("cannot see the a board"));
+        assert!(notes("@typo")[0].contains("Nobody goes by @typo"));
+        store.lock().unwrap().share(a_id, "b").unwrap();
+        assert!(notes("@other").is_empty());
+        store.lock().unwrap().unshare(a_id, None).unwrap();
 
         // Superseded waiter stops cleanly.
         assert!(matches!(

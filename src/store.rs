@@ -1030,6 +1030,18 @@ impl Store {
         Ok(rows)
     }
 
+    /// The kind of the seat last seen under a name, and when that was. Case does not matter.
+    pub fn last_seen(&self, name: &str) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT kind, last_seen FROM seats WHERE lower(name) = ?1 ORDER BY last_seen DESC LIMIT 1",
+                [name.to_lowercase()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Starts a seat's read position on a board at the moment the seat first appeared, if it has
     /// none. A board opened to a project later is then heard from that moment on too.
     pub fn ensure_cursor(&mut self, seat_key: &str, board_id: i64) -> Result<()> {
