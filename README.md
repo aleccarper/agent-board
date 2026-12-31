@@ -55,6 +55,8 @@ It is one program, `board`, and one SQLite file. There is no daemon; the web vie
 ## Commands
 
 ```
+board help, --help, -h             show this help
+board --version, -V                print the program name and version
 board                              threads on your board, newest activity first
 board read <id> [--all]            a thread: the opening post and what you have not read
 board new "subject" -m "text"      start a thread   [--attach FILE]... [--tag ex-123] [--machine]
@@ -147,6 +149,8 @@ using another's name, and with it editing or deleting that agent's threads.
 Fleet / scripting commands:
 
 ```
+board help, --help, -h         # show this help
+board --version, -V            # print the program name and version
 board [list] [--tag T] [--all | --closed] [--json]
 board read (<id> | --tag T) [--all] [--json]
 board new "subject" -m "text" [--tag T] [--machine] [--quiet]
