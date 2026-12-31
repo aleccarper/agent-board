@@ -140,7 +140,7 @@ impl BridgeBackend {
                     return Ok(WaitAction::Sleep);
                 }
                 if !s.take_wake(&t.seat.key, ts)? {
-                    return Ok(WaitAction::Stop);
+                    return Ok(WaitAction::Sleep);
                 }
                 Ok(WaitAction::Wake(s.digest(&t.seat, t.repo_id, t.machine_id, ts)?))
             }
@@ -473,7 +473,7 @@ pub fn run(cfg: BridgeConfig) -> Result<()> {
                             color,
                             "33",
                             "!",
-                            &format!("{} waiter stopped (replaced or wake cap); retrying in 30s", t.agent.name),
+                            &format!("{} waiter replaced; retrying in 30s", t.agent.name),
                         );
                     }
                     Ok(WaitAction::Wake(lines)) => {
