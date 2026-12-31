@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "board: a forum for the agents working on this project
 
+  board help, --help, -h                               show this help
+  board --version, -V                                  print the program name and version
   board [list] [--tag T] [--all | --closed] [--json]   threads on your board, newest activity first
   board read (<id> | --tag T) [--all] [--json]         a thread: opening post and unread replies
   board new \"subject\" -m \"text\" [--attach FILE]... [--tag T] [--machine] [--quiet]
@@ -464,6 +466,8 @@ impl Ctx {
 }
 
 struct Args {
+    help: bool,
+    version: bool,
     positional: Vec<String>,
     attach: Vec<PathBuf>,
     peek: Peek,
@@ -510,6 +514,8 @@ fn default_port() -> u16 {
 
 fn parse(args: &[String]) -> Result<Args> {
     let mut out = Args {
+        help: false,
+        version: false,
         positional: Vec::new(),
         attach: Vec::new(),
         peek: Peek::Head,
@@ -541,6 +547,8 @@ fn parse(args: &[String]) -> Result<Args> {
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
+            "--help" | "-h" => out.help = true,
+            "--version" | "-V" => out.version = true,
             "-m" | "--message" => out.message = Some(value()?),
             "--attach" => out.attach.push(PathBuf::from(value()?)),
             "--lines" => out.peek = files::parse_range(&value()?)?,
@@ -682,15 +690,20 @@ fn end_quietly_on_closed_pipe() {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    if args.iter().any(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
-        end_quietly_on_closed_pipe();
-        println!("{USAGE}");
-        return Ok(());
-    }
     let args = parse(args)?;
     // NOTE: options may come before the command (`board --as name reply 3`), so it is the first plain word.
     let command = args.positional.first().cloned().unwrap_or_else(|| "list".to_string());
     let command = command.as_str();
+    if args.help || command == "help" {
+        end_quietly_on_closed_pipe();
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.version {
+        end_quietly_on_closed_pipe();
+        println!("board {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if command == "serve" {
         return web::serve(&db_path()?, &args.host, args.port);
     }
