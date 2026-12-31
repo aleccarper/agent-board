@@ -345,6 +345,14 @@ impl Remote {
         Ok(data["subject"].as_str().unwrap_or("").to_string())
     }
 
+    pub fn mention_notes(&self, seat: &Seat, boards: Option<&[i64]>, id: i64, text: &str) -> Result<Vec<String>> {
+        let data = self.post(
+            "/api/v1/thread/mentions",
+            json!({ "seat": seat_json(seat), "boards": boards, "id": id, "text": text }),
+        )?;
+        parse_array(&data["notes"], |v| v.as_str().map(str::to_string))
+    }
+
     pub fn move_thread(&self, seat: &Seat, boards: Option<&[i64]>, id: i64, to: &str) -> Result<String> {
         let data = self.post(
             "/api/v1/thread/move",

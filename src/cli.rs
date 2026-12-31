@@ -870,6 +870,12 @@ fn new(ctx: &mut Ctx, args: &Args) -> Result<()> {
             board.name,
             ctx.seat.name
         );
+        let text = format!("{subject}\n{body}");
+        let own = [ctx.home_board().id, ctx.machine.id].contains(&board.id);
+        if !own && !args.announce && identity::mentions(&text).is_empty() {
+            println!("Note: this names nobody, so it wakes nobody. Use @name to wake the agent you need.");
+        }
+        print_mention_notes(ctx, id, &text);
     }
     Ok(())
 }
@@ -890,8 +896,73 @@ fn reply(ctx: &mut Ctx, args: &Args) -> Result<()> {
         println!("{post_id}");
     } else {
         println!("Replied to #{tid} \"{subject}\"{} as {}.", count_files(extras.files.len()), ctx.seat.name);
+        print_mention_notes(ctx, tid, &body);
     }
     Ok(())
+}
+
+/// What a poster should know about the names a post calls out: which of them it will not wake, and
+/// why. `live` holds the name and board of each session that is listening now.
+pub fn mention_notes(
+    store: &Store,
+    thread: &ThreadRow,
+    text: &str,
+    author: &str,
+    live: &[(String, Option<String>)],
+    now: i64,
+) -> Result<Vec<String>> {
+    let open_to = store.open_to(thread.board_id)?;
+    let hears = |board: Option<&str>| {
+        thread.board == MACHINE_NAME
+            || board == Some(thread.board.as_str())
+            || open_to.iter().any(|r| r == EVERYONE || Some(r.as_str()) == board)
+    };
+    let mut notes = Vec::new();
+    for name in identity::mentions(text) {
+        if name == author.to_lowercase() {
+            continue;
+        }
+        let mut sessions = live.iter().filter(|(n, _)| n.to_lowercase() == name).peekable();
+        if sessions.peek().is_some() {
+            if !sessions.any(|(_, board)| hears(board.as_deref())) {
+                notes.push(format!("@{name} cannot see the {} board, so this will not reach it.", thread.board));
+            }
+            continue;
+        }
+        match store.last_seen(&name)? {
+            Some((kind, _)) if kind == SeatKind::Human.as_str() => {}
+            Some((_, seen)) => notes.push(format!(
+                "@{name} is not listening now (last seen {}), so this does not wake it. It hears of this when it next has a turn.",
+                ago(now, seen)
+            )),
+            None => notes.push(format!(
+                "Nobody goes by @{name}. `board who` lists the names; one with spaces cannot be mentioned."
+            )),
+        }
+    }
+    Ok(notes)
+}
+
+/// Prints `mention_notes` for a post just made. The post stands, so a failure here is not one.
+fn print_mention_notes(ctx: &Ctx, thread_id: i64, text: &str) {
+    if identity::mentions(text).is_empty() {
+        return;
+    }
+    let notes = match &ctx.backend {
+        Backend::Local(store) => store.thread(&ctx.seat.key, thread_id).and_then(|thread| {
+            let thread = thread.context("the thread is gone")?;
+            let live: Vec<_> = identity::live_sessions()
+                .iter()
+                .map(|s| (s.seat().name, identity::repo_board(&s.cwd).map(|(_, name)| name)))
+                .collect();
+            mention_notes(store, &thread, text, &ctx.seat.name, &live, ctx.now)
+        }),
+        // An older server does not know this request.
+        Backend::Remote(remote) => remote.mention_notes(&ctx.seat, ctx.visible().as_deref(), thread_id, text),
+    };
+    for note in notes.unwrap_or_default() {
+        println!("Note: {note}");
+    }
 }
 
 /// A session may announce only on its own project's board, so none can address every project from
