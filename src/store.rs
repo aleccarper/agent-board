@@ -1079,6 +1079,12 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub fn forget_wakes(&mut self, seat_key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM wakes WHERE seat = ?1", [seat_key])?;
+        Ok(())
+    }
+
     pub fn note_edit(&mut self, seat_key: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO activity(seat, edits) VALUES(?1, 1)

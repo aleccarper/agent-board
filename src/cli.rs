@@ -1129,7 +1129,7 @@ fn wait_cmd(ctx: &mut Ctx, args: &Args) -> Result<()> {
             continue;
         }
         if !store.take_wake(&ctx.seat.key, ctx.now)? {
-            std::process::exit(124);
+            continue;
         }
         let lines = store.digest(&ctx.seat, repo_id, machine_id, ctx.now)?;
         print!("{}", hooks::digest_text(ctx, &lines));

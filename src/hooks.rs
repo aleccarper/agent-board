@@ -100,7 +100,7 @@ fn wake_message(ctx: &Ctx, lines: &[DigestLine]) -> String {
 
 /// Runs in the background while a session sits idle and returns the text to wake it with when
 /// another agent posts something aimed at it. Returns nothing when the session ends, a newer
-/// waiter takes over, the seat has been woken too often, or the wait runs out.
+/// waiter takes over or the wait runs out.
 fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
     let deadline = ctx.now + WAIT_SECS;
     if matches!(ctx.backend, Backend::Remote(_)) {
@@ -165,7 +165,8 @@ fn wait(ctx: &mut Ctx, session_id: &str) -> Result<Option<String>> {
             continue;
         }
         if !store.take_wake(&ctx.seat.key, ctx.now)? {
-            return Ok(None);
+            // Over the hourly limit: stay, and deliver the posts once it allows.
+            continue;
         }
         let lines = store.digest(&ctx.seat, repo_id, machine_id, ctx.now)?;
         return Ok(Some(wake_message(ctx, &lines)));

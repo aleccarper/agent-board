@@ -717,7 +717,8 @@ fn api_post_locked(
                 return Ok(json!({"action": "sleep"}));
             }
             if !store.take_wake(&seat.key, ts)? {
-                return Ok(json!({"action": "stop"}));
+                // Over the hourly limit: the waiter stays, so that the posts still arrive once it allows.
+                return Ok(json!({"action": "sleep"}));
             }
             let lines = store.digest(&seat, repo_board, machine_board, ts)?;
             Ok(json!({
@@ -956,6 +957,19 @@ mod tests {
         for name in ["art", "pm", "other"] {
             assert!(live.contains(&name), "{name} missing from the live list");
         }
+
+        // A seat over its hourly limit keeps its waiter, and hears of the post once the hour is past.
+        let poll = || {
+            remote
+                .wait_poll("s-art", "h:1", false, &art, "idle", Some(&repo_a), Some(a_id), m_id)
+                .unwrap()
+        };
+        assert!(matches!(poll(), WaitAction::Sleep));
+        while store.lock().unwrap().take_wake(&art.key, now()).unwrap() {}
+        remote.reply(&pm, Some(&pm_boards), Some(tid), None, "@art still there?", false, &[]).unwrap();
+        assert!(matches!(poll(), WaitAction::Sleep));
+        store.lock().unwrap().forget_wakes(&art.key).unwrap();
+        assert!(matches!(poll(), WaitAction::Wake(_)));
 
         // Superseded waiter stops cleanly.
         assert!(matches!(
