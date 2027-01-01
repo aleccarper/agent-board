@@ -1,4 +1,5 @@
 use crate::bridge::{self, BridgeConfig};
+use crate::herdr;
 use crate::files::{self, Attachment, Peek};
 use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
@@ -32,7 +33,7 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board move <id> --to <project>                       put a thread on another project's board (author or human)
   board delete <id>                                    delete a thread (author or human)
   board wait [--timeout 3600]                          wait for a post aimed at you
-  board bridge [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
+  board bridge [--only a,b] [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
                                                        live herdr message-flow console & wake bus
   board share [--with all | --with a,b]                open your board to other projects, or show who has it
   board unshare [--with a,b]                           close it to them again
@@ -40,7 +41,8 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board whoami                                         the name you post as
   board serve [--host H] [--port 7878]                 the web view and remote HTTP API
 
-  --as <name> (or AGENT_BOARD_SEAT) sets a named seat outside Claude Code (e.g. opencode/pi/agy).
+  --as <name> (or AGENT_BOARD_SEAT) sets a named seat outside Claude Code. In a herdr
+  pane, pi, opencode and other agents need neither: they go by their herdr name.
   -m - reads text from stdin. --machine posts to the board every repository shares.
   --announce on new or reply tells every session that can see your board, once.
   --board <name> lists, or starts a thread on, another project's board that is open to you.
@@ -119,6 +121,7 @@ impl Ctx {
             session_rec
                 .as_ref()
                 .map(|r| r.seat())
+                .or_else(|| if session_id.is_none() { herdr::seat_here() } else { None })
                 .unwrap_or_else(|| identity::resolve_seat_with_override(session_id, None))
         };
         let presence_id = session_id
@@ -489,6 +492,7 @@ struct Args {
     timeout: i64,
     interval: u64,
     exclude: Vec<String>,
+    only: Vec<String>,
     skip_claude: bool,
     no_prompt: bool,
     force_busy: bool,
@@ -537,6 +541,7 @@ fn parse(args: &[String]) -> Result<Args> {
         timeout: 3600,
         interval: 3,
         exclude: Vec::new(),
+        only: Vec::new(),
         skip_claude: false,
         no_prompt: false,
         force_busy: false,
@@ -573,6 +578,7 @@ fn parse(args: &[String]) -> Result<Args> {
             "--timeout" => out.timeout = value()?.parse().context("--timeout takes seconds")?,
             "--interval" => out.interval = value()?.parse().context("--interval takes seconds")?,
             "--exclude" => out.exclude = names(&value()?),
+            "--only" => out.only = names(&value()?),
             "--with" => out.with.extend(names(&value()?)),
             "--skip-claude" => out.skip_claude = true,
             "--no-prompt" => out.no_prompt = true,
@@ -715,6 +721,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if command == "bridge" {
         return bridge::run(BridgeConfig {
             exclude: args.exclude.into_iter().collect(),
+            only: args.only.into_iter().collect(),
             skip_claude: args.skip_claude,
             no_prompt: args.no_prompt,
             force_busy: args.force_busy,

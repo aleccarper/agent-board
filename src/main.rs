@@ -1,4 +1,5 @@
 mod bridge;
+mod herdr;
 mod cli;
 mod files;
 mod hooks;
