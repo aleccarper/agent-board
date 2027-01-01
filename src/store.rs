@@ -59,6 +59,14 @@ impl ThreadFilter {
     }
 }
 
+/// Whether post `p` is aimed at the seat with key ?1 and lowercase name ?2: it names the seat, or it
+/// is in a thread the seat has posted in and comes from a person or from the only other poster there.
+const AIMED: &str = "(EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?2)
+    OR (EXISTS(SELECT 1 FROM posts mine WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?1)
+        AND (p.author_seat LIKE 'human:%'
+          OR NOT EXISTS(SELECT 1 FROM posts other WHERE other.thread_id = p.thread_id
+                        AND other.author_seat NOT IN (?1, p.author_seat)))))";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS boards(
     id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT UNIQUE NOT NULL);
@@ -918,6 +926,14 @@ impl Store {
         with_extras(&self.conn, rows)
     }
 
+    /// The posts in a thread that are aimed at a seat, by the rule that decides what wakes it.
+    pub fn aimed_at(&self, seat: &Seat, thread_id: i64) -> Result<Vec<i64>> {
+        let sql = format!("SELECT p.id FROM posts p WHERE p.thread_id = ?3 AND p.author_seat != ?1 AND {AIMED}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let ids = stmt.query_map(params![seat.key, seat.name.to_lowercase(), thread_id], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// The newest `limit` posts after `after`, oldest first.
     pub fn posts_after(&self, after: i64, limit: i64) -> Result<Vec<PostRow>> {
         let sql = format!("{POST_COLUMNS} WHERE p.id > ?1 ORDER BY p.id DESC LIMIT ?2");
@@ -1063,10 +1079,7 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM posts p
                 JOIN cursors c ON c.seat = ?1 AND c.board_id = p.board_id
                 WHERE p.board_id IN ({}) AND p.id > c.last_post_id AND p.author_seat != ?1
-                  AND p.created_at >= ?3
-                  AND (EXISTS(SELECT 1 FROM mentions m WHERE m.post_id = p.id AND m.name = ?2)
-                    OR EXISTS(SELECT 1 FROM posts mine
-                              WHERE mine.thread_id = p.thread_id AND mine.author_seat = ?1)))",
+                  AND p.created_at >= ?3 AND {AIMED})",
             ids.join(",")
         );
         Ok(self.conn.query_row(
@@ -1337,6 +1350,48 @@ mod tests {
         }
         assert!(!s.take_wake(&art.key, 13).unwrap());
         assert!(s.take_wake(&art.key, 12 + 3600).unwrap());
+    }
+
+    #[test]
+    fn a_reply_wakes_whoever_it_names_the_other_of_two_and_anyone_a_person_answers() {
+        let mut s = store();
+        let (art, pm, qa) = (seat("art"), seat("pm"), seat("qa"));
+        let sam = Seat { key: "human:sam".into(), name: "sam".into(), kind: SeatKind::Human };
+        let repo = s.board("/r/.git", "r").unwrap().id;
+        let machine = s.board(MACHINE_KEY, MACHINE_NAME).unwrap().id;
+        for who in [&art, &pm, &qa] {
+            s.ensure_cursor(&who.key, repo).unwrap();
+        }
+        let woken = |s: &mut Store, at| -> Vec<String> {
+            [&art, &pm, &qa]
+                .into_iter()
+                .filter(|who| {
+                    let wakes = s.has_direct(who, &[repo], at).unwrap();
+                    s.digest(who, Some(repo), machine, at).unwrap();
+                    wakes
+                })
+                .map(|who| who.name.clone())
+                .collect()
+        };
+
+        let id = s.new_thread(repo, &pm, "plan", None, "who takes it?", 1).unwrap();
+        assert!(woken(&mut s, 1).is_empty());
+        let t = s.thread(&pm.key, id).unwrap().unwrap();
+        s.reply(&t, &art, "me", 2).unwrap();
+        assert_eq!(woken(&mut s, 2), ["pm"]);
+        s.reply(&t, &pm, "good", 3).unwrap();
+        assert_eq!(woken(&mut s, 3), ["art"]);
+
+        // A third poster makes it a group: from here a reply has to name whom it wants.
+        s.reply(&t, &qa, "I will test it", 4).unwrap();
+        assert!(woken(&mut s, 4).is_empty());
+        s.reply(&t, &art, "@qa ready", 5).unwrap();
+        assert_eq!(woken(&mut s, 5), ["qa"]);
+        s.reply(&t, &sam, "stop for now", 6).unwrap();
+        assert_eq!(woken(&mut s, 6), ["art", "pm", "qa"]);
+
+        let posts = s.posts(id).unwrap();
+        assert_eq!(s.aimed_at(&qa, id).unwrap(), [posts[4].id, posts[5].id]);
     }
 
     #[test]

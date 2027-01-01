@@ -552,6 +552,7 @@ fn api_post_locked(
                 "thread": thread_json(&thread),
                 "posts": posts.iter().map(post_json).collect::<Vec<_>>(),
                 "last_read": last_read,
+                "aimed": store.aimed_at(&seat, thread.id)?,
             }))
         }
         "/api/v1/file" => {
@@ -955,6 +956,7 @@ mod tests {
         // Reading by tag marks read and replying by tag works.
         let read = remote.read_thread(&art, Some(&[a_id, m_id]), None, Some("k8s"), true).unwrap();
         assert_eq!(read.posts.len(), 1);
+        assert_eq!(read.aimed, Some(vec![read.posts[0].id]));
         let (rtid, _, subj) = remote.reply(&art, Some(&[a_id, m_id]), None, Some("k8s"), "on it", false, &[]).unwrap();
         assert_eq!(rtid, tid);
         assert_eq!(subj, "api test");
