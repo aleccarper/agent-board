@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent board bridge: wakes agents in herdr panes
+
+[Service]
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/board bridge --skip-claude
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
