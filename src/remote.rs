@@ -29,6 +29,8 @@ pub struct ReadResult {
     pub thread: ThreadRow,
     pub posts: Vec<PostRow>,
     pub last_read: i64,
+    /// The posts aimed at the reader, or nothing from a server too old to say.
+    pub aimed: Option<Vec<i64>>,
 }
 
 pub enum WaitAction {
@@ -220,6 +222,7 @@ impl Remote {
             thread: parse_thread(&data["thread"]).context("missing thread")?,
             posts: parse_array(&data["posts"], parse_post)?,
             last_read: data["last_read"].as_i64().unwrap_or(0),
+            aimed: data["aimed"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()),
         })
     }
 

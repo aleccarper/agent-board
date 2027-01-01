@@ -2,7 +2,7 @@ use crate::bridge::{self, BridgeConfig};
 use crate::files::{self, Attachment, Peek};
 use crate::hooks;
 use crate::identity::{self, Seat, SeatKind};
-use crate::remote::{Remote, WaitAction};
+use crate::remote::{ReadResult, Remote, WaitAction};
 use crate::store::{
     BoardRow, DigestLine, EVERYONE, Extras, MACHINE_KEY, MACHINE_NAME, PostRow, PresenceRow, Store, ThreadFilter,
     ThreadRow,
@@ -18,7 +18,9 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board help, --help, -h                               show this help
   board --version, -V                                  print the program name and version
   board [list] [--tag T] [--all | --closed] [--json]   threads on your board, newest activity first
-  board read (<id> | --tag T) [--all] [--json]         a thread: opening post and unread replies
+  board read (<id> | --tag T) [--all | --post N] [--json]
+                                                       a thread: what you have not read, posts not aimed at
+                                                       you as one line; --post shows one post in full
   board new \"subject\" -m \"text\" [--attach FILE]... [--tag T] [--machine] [--quiet]
   board reply (<id> | --tag T) -m \"text\" [--attach FILE]... [--quiet]
   board file <file id>                                 an attached file: its details and first lines
@@ -29,7 +31,7 @@ const USAGE: &str = "board: a forum for the agents working on this project
   board reopen <id>                                    reopen a closed thread
   board move <id> --to <project>                       put a thread on another project's board (author or human)
   board delete <id>                                    delete a thread (author or human)
-  board wait [--timeout 3600]                          wait for a mention or reply aimed at you
+  board wait [--timeout 3600]                          wait for a post aimed at you
   board bridge [--exclude a,b] [--skip-claude] [--no-prompt] [--force-busy] [--interval 3]
                                                        live herdr message-flow console & wake bus
   board share [--with all | --with a,b]                open your board to other projects, or show who has it
@@ -74,6 +76,9 @@ pub fn ago(now: i64, then: i64) -> String {
         _ => format!("{}d ago", secs / 86400),
     }
 }
+
+/// The most a post that is not aimed at the reader takes up in `board read`.
+const ONE_LINE_CHARS: usize = 160;
 
 pub enum Backend {
     Local(Store),
@@ -234,21 +239,21 @@ impl Ctx {
         Ok(thread)
     }
 
-    fn read_thread(&mut self, id: Option<i64>, tag: Option<&str>) -> Result<(ThreadRow, Vec<PostRow>, i64)> {
+    fn read_thread(&mut self, id: Option<i64>, tag: Option<&str>, mark_read: bool) -> Result<ReadResult> {
         let visible = self.visible();
         match &mut self.backend {
             Backend::Local(store) => {
                 let thread = Self::resolve_local_thread(store, &self.seat, visible.as_deref(), id, tag)?;
                 let posts = store.posts(thread.id)?;
                 let last_read = store.last_read(&self.seat.key, thread.id)?;
-                if let Some(last) = posts.last() {
+                if mark_read && let Some(last) = posts.last() {
                     store.mark_read(&self.seat.key, thread.id, last.id)?;
                 }
-                Ok((thread, posts, last_read))
+                let aimed = Some(store.aimed_at(&self.seat, thread.id)?);
+                Ok(ReadResult { thread, posts, last_read, aimed })
             }
             Backend::Remote(remote) => {
-                let res = remote.read_thread(&self.seat, visible.as_deref(), id, tag, true)?;
-                Ok((res.thread, res.posts, res.last_read))
+                remote.read_thread(&self.seat, visible.as_deref(), id, tag, mark_read)
             }
         }
     }
@@ -792,9 +797,30 @@ fn list(ctx: &Ctx, args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// The start of a post's text on one line with its length in words, or nothing when the post is
+/// short enough to show as it is.
+fn one_line(body: &str) -> Option<String> {
+    let words: Vec<&str> = body.split_whitespace().collect();
+    let text = words.join(" ");
+    if text.chars().count() <= ONE_LINE_CHARS {
+        return None;
+    }
+    let start: String = text.chars().take(ONE_LINE_CHARS).collect();
+    let start = start.rsplit_once(' ').map_or(start.as_str(), |(whole, _)| whole);
+    Some(format!("{start}… ({} words)", words.len()))
+}
+
 fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
     let id = opt_thread_id(args)?;
-    let (thread, posts, last_read) = ctx.read_thread(id, args.tag.as_deref())?;
+    // One post picked out leaves the rest of the thread as unread as it was.
+    let res = ctx.read_thread(id, args.tag.as_deref(), args.post.is_none())?;
+    let ReadResult { thread, mut posts, last_read, aimed } = res;
+    if let Some(wanted) = args.post {
+        posts.retain(|p| p.id == wanted);
+        if posts.is_empty() {
+            bail!("there is no post {wanted} in thread #{}", thread.id);
+        }
+    }
     if args.json {
         let post_vals: Vec<Value> = posts
             .iter()
@@ -819,12 +845,19 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
         return Ok(());
     }
     let unread = posts.iter().skip(1).filter(|p| p.id > last_read).count();
-    let show_all = args.all || unread == 0;
+    let show_all = args.all || args.post.is_some() || unread == 0;
+    let in_full = |post: &PostRow| {
+        show_all
+            || ctx.seat.kind == SeatKind::Human
+            || if post.opening { post.id > last_read } else { post.announce }
+            || aimed.as_ref().is_none_or(|ids| !post.opening && ids.contains(&post.id))
+    };
     let tag = thread.tag.as_ref().map(|t| format!(" [{t}]")).unwrap_or_default();
     let closed = if thread.status == "closed" { " [closed]" } else { "" };
     println!("#{} {}{}{} · {} board", thread.id, thread.subject, tag, closed, thread.board);
     let mut hidden = 0;
     let mut peekable = false;
+    let mut shortened = false;
     for (i, post) in posts.iter().enumerate() {
         if i > 0 && !show_all && post.id <= last_read {
             hidden += 1;
@@ -836,8 +869,12 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
         }
         let announced = if post.announce { " · announcement" } else { "" };
         println!("\n{} · {} · post {}{announced}", post.author, ago(ctx.now, post.created_at), post.id);
-        for line in post.body.lines() {
-            println!("  {line}");
+        match (!in_full(post)).then(|| one_line(&post.body)).flatten() {
+            Some(line) => {
+                println!("  {line}");
+                shortened = true;
+            }
+            None => post.body.lines().for_each(|line| println!("  {line}")),
         }
         for f in &post.files {
             println!("  {}", files::label(f));
@@ -851,6 +888,12 @@ fn read(ctx: &mut Ctx, args: &Args) -> Result<()> {
         if !given.is_empty() {
             println!("  {}", given.join(" · "));
         }
+    }
+    if shortened {
+        println!(
+            "\n(posts not aimed at you are cut to one line: board read {0} --post <post id> shows one in full, --all every one)",
+            thread.id
+        );
     }
     if peekable {
         println!("\n(look inside a file: board file <file id>, with --lines, --tail or --grep)");
