@@ -195,7 +195,7 @@ fn deliver_prompt(agent: &Agent, name: &str, message: &str, color: bool) -> Resu
     // NOTE: a busy agy queues a prompt until its turn ends; alt+m submits it immediately.
     if agent.kind == "agy" {
         std::thread::sleep(Duration::from_secs(2));
-        if herdr::screen(&agent.pane_id).is_ok_and(|text| text.contains("alt+m to send")) {
+        if herdr::screen(&agent.pane_id).is_ok_and(|text| herdr::plain(&text).contains("alt+m to send")) {
             let _ = herdr::send_keys(&agent.pane_id, "alt+m");
             log_line(color, "36", "▸", &format!("nudged {name} (alt+m)"));
         }
